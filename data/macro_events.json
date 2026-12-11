@@ -1,0 +1,29 @@
+{
+  "description": "台美股盤前風險預警專用總經與重要財經事件行事曆（日期格式 YYYY-MM-DD）",
+  "events": [
+    {
+      "date": "2026-12-13",
+      "event": "美國 CPI 消費者物價指數公布",
+      "importance": "high",
+      "impact_note": "牽動聯準會利率預期與美債殖利率，直接影響科技與半導體估值"
+    },
+    {
+      "date": "2026-12-17",
+      "event": "美國 FOMC 利率決議與鮑威爾記者會",
+      "importance": "high",
+      "impact_note": "關注利率點陣圖與降息步調指引，易放大隔夜美股與台指波動"
+    },
+    {
+      "date": "2027-01-08",
+      "event": "美國非農就業報告 (NFP)",
+      "importance": "high",
+      "impact_note": "評估美國勞動市場韌性與經濟軟著陸機率"
+    },
+    {
+      "date": "2027-01-14",
+      "event": "台積電 (2330.TW) 季度法說會",
+      "importance": "high",
+      "impact_note": "揭示先進製程產能利用率、AI 需求展望與資本支出指引"
+    }
+  ]
+}

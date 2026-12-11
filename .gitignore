@@ -1,0 +1,16 @@
+# 虛擬環境與快取
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+
+# 敏感設定與金鑰
+.env
+.streamlit/secrets.toml
+
+# 本機執行產生的暫存與個人資料（不應上傳公開雲端）
+data/cache.db
+data/portfolio.json
+data/trade_journal.db
+data/last_scan_report.txt
