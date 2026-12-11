@@ -702,43 +702,6 @@ with tab5:
                     use_container_width=True,
                     hide_index=True,
                 )
-
-    st.divider()
-    with st.expander("💾 雲端備份與還原（解決免費雲端容器重啟重置帳本）"):
-        st.caption("若部署於免費雲端空間，建議更新持股後下載 JSON 備份；容器重啟時直接上傳即可一秒還原。")
-        bk_c1, bk_c2 = st.columns(2)
-        with bk_c1:
-            current_pf_json = json.dumps(load_portfolio(), ensure_ascii=False, indent=2)
-            st.download_button(
-                "⬇️ 匯出持股備份 (JSON)",
-                data=current_pf_json,
-                file_name="portfolio_backup.json",
-                mime="application/json",
-                use_container_width=True,
-            )
-        with bk_c2:
-            uploaded_pf = st.file_uploader(
-                "⬆️ 匯入還原持股 JSON",
-                type=["json"],
-                key="pf_restore_uploader",
-            )
-            if uploaded_pf is not None:
-                try:
-                    restored = json.load(uploaded_pf)
-                    if isinstance(restored, dict) and isinstance(restored.get("positions"), list):
-                        if st.button("✅ 確認覆蓋還原帳本", key="btn_confirm_restore_pf"):
-                            save_portfolio(
-                                {
-                                    "total_capital": float(restored.get("total_capital", 1_000_000.0)),
-                                    "positions": restored["positions"],
-                                }
-                            )
-                            st.success("持股帳本已還原成功！")
-                            st.rerun()
-                    else:
-                        st.error("JSON 格式不正確（缺少 positions 陣列）。")
-                except Exception as exc:
-                    st.error(f"讀取備份檔失敗：{exc}")
             else:
                 st.info((twse_sector or {}).get("error", "暫無類股資金佔比資料"))
         with tw2:
@@ -755,43 +718,6 @@ with tab5:
                     use_container_width=True,
                     hide_index=True,
                 )
-
-    st.divider()
-    with st.expander("💾 雲端備份與還原（解決免費雲端容器重啟重置帳本）"):
-        st.caption("若部署於免費雲端空間，建議更新持股後下載 JSON 備份；容器重啟時直接上傳即可一秒還原。")
-        bk_c1, bk_c2 = st.columns(2)
-        with bk_c1:
-            current_pf_json = json.dumps(load_portfolio(), ensure_ascii=False, indent=2)
-            st.download_button(
-                "⬇️ 匯出持股備份 (JSON)",
-                data=current_pf_json,
-                file_name="portfolio_backup.json",
-                mime="application/json",
-                use_container_width=True,
-            )
-        with bk_c2:
-            uploaded_pf = st.file_uploader(
-                "⬆️ 匯入還原持股 JSON",
-                type=["json"],
-                key="pf_restore_uploader",
-            )
-            if uploaded_pf is not None:
-                try:
-                    restored = json.load(uploaded_pf)
-                    if isinstance(restored, dict) and isinstance(restored.get("positions"), list):
-                        if st.button("✅ 確認覆蓋還原帳本", key="btn_confirm_restore_pf"):
-                            save_portfolio(
-                                {
-                                    "total_capital": float(restored.get("total_capital", 1_000_000.0)),
-                                    "positions": restored["positions"],
-                                }
-                            )
-                            st.success("持股帳本已還原成功！")
-                            st.rerun()
-                    else:
-                        st.error("JSON 格式不正確（缺少 positions 陣列）。")
-                except Exception as exc:
-                    st.error(f"讀取備份檔失敗：{exc}")
             else:
                 st.info((twse_margin or {}).get("error", "暫無大盤信用交易資料"))
 
