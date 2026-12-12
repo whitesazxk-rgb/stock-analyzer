@@ -29,6 +29,11 @@ from src.news_sentiment_monitor import (
     determine_risk_light,
     evaluate_market_extreme_signal,
 )
+from src.opportunity_scanner import (
+    StockOpportunity,
+    generate_swap_recommendations,
+    score_1_to_4w_opportunity,
+)
 from src.technical import analyze_technicals
 from src.trade_gate import (
     evaluate_entry_gate,
@@ -458,3 +463,75 @@ def test_trade_journal_crud_and_review():
 
         delete_trade(id2, db_path=db_path)
         assert len(list_trades(db_path)) == 1
+
+
+def test_opportunity_1_to_4w_scoring():
+    high_score, hi, _, tag_hi = score_1_to_4w_opportunity(
+        tech_score=80.0,
+        weinstein_stage="第二階段（主升/上升期）",
+        rs_20d=6.5,
+        smart_money_score=10.0,
+        news_score=70.0,
+        risk_reward_ratio=2.5,
+        has_upcoming_event=False,
+        etf_status="",
+    )
+    assert high_score >= 80.0
+    assert tag_hi == "🔥 優先候選"
+    assert len(hi) >= 3
+
+    low_score, _, warn, tag_lo = score_1_to_4w_opportunity(
+        tech_score=30.0,
+        weinstein_stage="第四階段（下跌期）",
+        rs_20d=-6.0,
+        smart_money_score=-8.0,
+        news_score=35.0,
+        risk_reward_ratio=1.2,
+        has_upcoming_event=True,
+        etf_status="",
+    )
+    assert low_score < 20.0
+    assert tag_lo == "⚠️ 轉弱避開"
+    assert len(warn) >= 3
+
+
+def test_swap_recommendations_logic():
+    weak_hold = StockOpportunity(
+        symbol="2603.TW", name="長榮", market="TW", latest_close=180.0,
+        potential_score=38.0, rs_20d_vs_benchmark=-4.0,
+        weinstein_stage="第四階段（下跌期）", tech_score=35.0, news_score=45.0,
+        smart_money_note="", stop_loss=170.0, target_price=200.0,
+        risk_reward_ratio=2.0, has_upcoming_event=False, event_summary="", etf_status="",
+    )
+    strong_hold = StockOpportunity(
+        symbol="2330.TW", name="台積電", market="TW", latest_close=1050.0,
+        potential_score=78.0, rs_20d_vs_benchmark=4.0,
+        weinstein_stage="第二階段（上升期）", tech_score=80.0, news_score=65.0,
+        smart_money_note="", stop_loss=1000.0, target_price=1150.0,
+        risk_reward_ratio=2.5, has_upcoming_event=False, event_summary="", etf_status="",
+    )
+    best_cand = StockOpportunity(
+        symbol="2308.TW", name="台達電", market="TW", latest_close=420.0,
+        potential_score=82.0, rs_20d_vs_benchmark=8.0,
+        weinstein_stage="第二階段（上升期）", tech_score=84.0, news_score=70.0,
+        smart_money_note="", stop_loss=395.0, target_price=480.0,
+        risk_reward_ratio=2.8, has_upcoming_event=False, event_summary="", etf_status="",
+    )
+    meta = {
+        "2603.TW": {"avg_cost": 190.0},
+        "2330.TW": {"avg_cost": 980.0},
+    }
+
+    # 1. 綠燈環境：弱股 (38) 對 強股 (82) 分差 +44 >= 18 -> 強烈建議換股；強股 (78) 分差 +4 -> 續抱
+    recs_green = generate_swap_recommendations(
+        [weak_hold, strong_hold], meta, [best_cand], risk_light="綠燈", is_over_exposed=False
+    )
+    assert recs_green[0].verdict == "🔄 強烈建議換股"
+    assert recs_green[0].target_symbol == "2308.TW"
+    assert recs_green[1].verdict == "🟢 建議續抱原股"
+
+    # 2. 紅燈環境：第四階段弱股優先建議賣出轉現金
+    recs_red = generate_swap_recommendations(
+        [weak_hold], meta, [best_cand], risk_light="紅燈", is_over_exposed=False
+    )
+    assert recs_red[0].verdict == "🔴 建議賣出轉現金"

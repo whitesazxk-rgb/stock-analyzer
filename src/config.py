@@ -15,6 +15,21 @@ DEFAULT_WATCHLIST = {
     "美股範例": ["NVDA", "AAPL", "MSFT", "TSLA"],
 }
 
+# 1~4 週潛力股海選與換股比對候選池
+SCANNER_UNIVERSE = {
+    "台股主流精選": [
+        "2330.TW", "2317.TW", "2454.TW", "2308.TW",
+        "2382.TW", "3231.TW", "2376.TW", "3017.TW",
+        "2303.TW", "3711.TW", "2603.TW", "2609.TW",
+        "2881.TW", "2882.TW", "2891.TW", "0050.TW",
+    ],
+    "美股主流精選": [
+        "NVDA", "AAPL", "MSFT", "TSM",
+        "AVGO", "AMD", "META", "AMZN",
+        "GOOGL", "TSLA", "PLTR", "QQQ",
+    ],
+}
+
 TW_INDEX_SYMBOLS = {"^TWII", "^TWOII"}
 
 INDEX_DISPLAY_NAMES = {

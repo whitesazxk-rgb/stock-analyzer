@@ -18,9 +18,10 @@ class LocalCache:
         self._init_db()
 
     def _init_db(self) -> None:
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         try:
             with conn:
+                conn.execute("PRAGMA journal_mode=WAL")
                 conn.execute(
                     """
                     CREATE TABLE IF NOT EXISTS cache_entries (
@@ -36,7 +37,7 @@ class LocalCache:
     def get(self, key: str) -> Optional[Any]:
         """讀取尚未過期的快取資料，若不存在或已過期則回傳 None。"""
         now = time.time()
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         try:
             row = conn.execute(
                 "SELECT payload, expires_at FROM cache_entries WHERE cache_key = ?",
@@ -57,7 +58,7 @@ class LocalCache:
         """寫入快取資料並設定有效秒數。"""
         expires_at = time.time() + ttl_seconds
         payload = json.dumps(value, ensure_ascii=False, default=str)
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=15.0)
         try:
             with conn:
                 conn.execute(

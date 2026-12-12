@@ -16,7 +16,7 @@ from src.batch_scanner import (
     run_daily_batch_scan,
     save_watchlist,
 )
-from src.config import DEFAULT_WATCHLIST, FAMOUS_INVESTORS_13F
+from src.config import DEFAULT_WATCHLIST, FAMOUS_INVESTORS_13F, SCANNER_UNIVERSE
 from src.decision import evaluate_profit_potential
 from src.event_guard import check_stock_upcoming_events
 from src.guru_tracker import (
@@ -29,6 +29,10 @@ from src.news_analysis import fetch_and_analyze_news
 from src.news_sentiment_monitor import (
     evaluate_market_extreme_signal,
     run_daily_premarket_monitor,
+)
+from src.opportunity_scanner import (
+    generate_ai_swap_brief,
+    run_opportunity_and_swap_scan,
 )
 from src.technical import analyze_technicals
 from src.trade_gate import (
@@ -400,9 +404,10 @@ else:
     m5.metric("長期獲利評分", f"{assessment.long_term_score} / 100")
 
 # --- 分頁內容 ---
-tab1, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(
+tab1, tab_opp, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(
     [
         "📊 綜合獲利判斷",
+        "🎯 1~4週選股與換股",
         "📈 線圖與技術分析",
         "📰 消息面與情緒",
         "🏆 名人選股與籌碼追蹤",
@@ -520,6 +525,173 @@ with tab1:
     else:
         st.caption("📐 目前顯示純量化規則分析報告（左側填入 Gemini API Key 可升級 AI 深度解讀）")
     st.markdown(report_text)
+
+with tab_opp:
+    st.markdown("### 🎯 1~4 週最具上漲潛力股一鍵篩選 ＋ 手上持股換股建議")
+    st.caption(
+        "整合技術面、溫斯坦四階段、20 日相對大盤強弱 (RS)、三大法人籌碼／ETF 季調、消息面情緒、3 天財報/除權息避雷與 2:1 盈虧比，幫您一次找出最強波段標的並診斷手上持股是否該汰弱留強。"
+    )
+
+    pf_opp = load_portfolio()
+    pf_positions_opp = pf_opp.get("positions", [])
+    pf_cap_opp = float(pf_opp.get("total_capital") or total_capital)
+
+    o_col1, o_col2 = st.columns([2, 1])
+    with o_col1:
+        selected_pools = st.multiselect(
+            "選擇要海選比對的候選池",
+            options=["台股主流精選", "美股主流精選", "我的自選股 (watchlist)"],
+            default=["台股主流精選", "我的自選股 (watchlist)"],
+            key="opp_pools_select",
+        )
+        extra_syms_raw = st.text_input(
+            "額外加入比對的代碼（逗號分隔，選填）",
+            placeholder="例如：3034, 2408, TSM",
+            key="opp_extra_syms",
+        )
+    with o_col2:
+        if pf_positions_opp:
+            st.success(f"已自動載入帳本 {len(pf_positions_opp)} 檔持股：" + "、".join(str(p.get("symbol")) for p in pf_positions_opp))
+            temp_holdings_raw = ""
+        else:
+            st.info("目前帳本尚未新增持股，您可下方直接輸入手上代碼進行換股測試：")
+            temp_holdings_raw = st.text_input(
+                "臨時輸入手上持股（逗號分隔，選填）",
+                placeholder="例如：2330, 2603, NVDA",
+                key="opp_temp_holdings",
+            )
+        include_pm_light = st.checkbox(
+            "同步檢查今日盤前大盤風險燈號（紅／黃燈自動防禦）",
+            value=True,
+            key="opp_include_pm",
+        )
+
+    if st.button("🚀 一鍵篩選 1~4 週最具上漲潛力股 ＋ 換股診斷", type="primary", use_container_width=True, key="btn_run_opp_scan"):
+        universe_list = []
+        for pool_name in selected_pools:
+            if pool_name == "我的自選股 (watchlist)":
+                universe_list.extend(load_watchlist())
+            else:
+                universe_list.extend(SCANNER_UNIVERSE.get(pool_name, []))
+        if extra_syms_raw.strip():
+            universe_list.extend([s.strip() for s in extra_syms_raw.split(",") if s.strip()])
+
+        effective_holdings = list(pf_positions_opp)
+        if not effective_holdings and temp_holdings_raw.strip():
+            effective_holdings = [
+                {"symbol": s.strip(), "shares": 1000, "avg_cost": 0.0, "mode": "存股模式"}
+                for s in temp_holdings_raw.split(",")
+                if s.strip()
+            ]
+
+        if not universe_list and not effective_holdings:
+            st.warning("請至少選擇一個候選池或輸入持股代碼。")
+        else:
+            prog_bar = st.progress(0.0, text="正在準備多維度數據掃描...")
+
+            def _update_prog(done: int, total: int, sym: str) -> None:
+                ratio = min(1.0, done / max(1, total))
+                prog_bar.progress(ratio, text=f"正在分析 `{sym}`（{done}/{total}）...")
+
+            scan_result = run_opportunity_and_swap_scan(
+                universe_symbols=universe_list,
+                holdings=effective_holdings,
+                total_capital=pf_cap_opp,
+                api_key=gemini_key,
+                include_premarket_light=include_pm_light,
+                progress_callback=_update_prog,
+            )
+            prog_bar.empty()
+            st.session_state["opp_scan_result"] = scan_result
+            st.session_state.pop("opp_ai_brief", None)
+
+    opp_res = st.session_state.get("opp_scan_result")
+    if opp_res is None:
+        st.info("點擊上方按鈕即可開始海選排序與持股換股診斷（約 10～25 秒完成）。")
+    else:
+        light_banner = (
+            f"**今日大盤風險燈號：{opp_res.risk_light}（風險總分 {opp_res.risk_score:.1f}/100"
+            f"{' ｜ ⚡ 已熔斷' if opp_res.circuit_breaker_triggered else ''}）**\n\n"
+            f"操作紀律：{opp_res.risk_action}（已掃描 {opp_res.scanned_count} 檔標的，產出時間 {opp_res.generated_at}）"
+        )
+        if opp_res.risk_light == "紅燈":
+            st.error(f"🔴 {light_banner}  \n⚠️ 提醒：紅燈期間以下排行僅供列為未來觀察名單，切勿盲目追價，弱勢持股應優先減碼轉現金。")
+        elif opp_res.risk_light == "黃燈":
+            st.warning(f"🟡 {light_banner}")
+        else:
+            st.success(f"🟢 {light_banner}")
+
+        st.markdown("#### 🔄 手上持股換股建議矩陣")
+        if not opp_res.swap_recommendations:
+            st.info("目前未提供手上持股，因此僅顯示潛力股海選排行（若要換股診斷，請至「💼 持股帳本」新增或於上方輸入臨時持股）。")
+        else:
+            swap_df = pd.DataFrame(
+                [
+                    {
+                        "原持股": f"{s.holding_symbol} ({s.holding_name[:12]})",
+                        "原股評分": s.holding_score,
+                        "原股階段": s.holding_stage.split("（")[0],
+                        "帳面損益": f"{s.holding_pnl_pct:+.2f}%" if s.holding_pnl_pct is not None else "未提供成本",
+                        "決策建議": s.verdict,
+                        "推薦替換標的": f"{s.target_symbol}" if s.target_symbol in {"-", "現金部位"} else f"{s.target_symbol} ({s.target_score}分)",
+                        "潛力分差": f"{s.score_diff:+.1f}" if s.target_score > 0 else "-",
+                        "目標進場 / 停損 / 目標價": (
+                            f"{s.target_entry:,.2f} / {s.target_stop:,.2f} / {s.target_tp:,.2f}"
+                            if s.target_entry > 0
+                            else "-"
+                        ),
+                        "具體判斷理由": s.reason,
+                    }
+                    for s in opp_res.swap_recommendations
+                ]
+            )
+            st.dataframe(swap_df, use_container_width=True, hide_index=True)
+
+        st.divider()
+        st.markdown("#### 🏆 未來 1~4 週最具上漲潛力排行（綜合評分由高到低）")
+        if opp_res.ranked_opportunities:
+            opp_df = pd.DataFrame(
+                [
+                    {
+                        "排名": idx + 1,
+                        "代碼": op.symbol,
+                        "名稱": op.name[:16],
+                        "1~4週潛力分": op.potential_score,
+                        "行動標籤": op.action_tag,
+                        "20日相對大盤": f"{op.rs_20d_vs_benchmark:+.1f}%",
+                        "溫斯坦階段": op.weinstein_stage.split("（")[0],
+                        "現價": op.latest_close,
+                        "參考停損 / 目標": f"{op.stop_loss:,.2f} / {op.target_price:,.2f}",
+                        "盈虧比": f"{op.risk_reward_ratio:.2f}:1",
+                        "1年回測勝率": f"{op.backtest_win_rate:.1f}%" if op.backtest_win_rate is not None else "-",
+                        "籌碼與量能": op.smart_money_note,
+                        "3天避雷": "⚠️ " + op.event_summary if op.has_upcoming_event else "安全",
+                    }
+                    for idx, op in enumerate(opp_res.ranked_opportunities)
+                ]
+            )
+            st.dataframe(opp_df, use_container_width=True, hide_index=True)
+
+            with st.expander("🔍 查看前 3 名潛力股詳細亮點與風險提醒"):
+                for op in opp_res.ranked_opportunities[:3]:
+                    st.markdown(f"**{op.symbol} — {op.name}**（綜合 `{op.potential_score}` 分｜{op.action_tag}）")
+                    if op.highlights:
+                        st.write("✨ 優勢亮點：" + "；".join(op.highlights))
+                    if op.warnings:
+                        st.write("⚠️ 風險提醒：" + "；".join(op.warnings))
+                    st.write("")
+
+        if opp_res.failed_symbols:
+            st.caption(f"以下代碼本次無法取得資料已自動略過：{', '.join(opp_res.failed_symbols)}")
+
+        st.divider()
+        if st.button("🤖 生成本週換股與波段佈局簡報", key="btn_opp_ai_brief"):
+            with st.spinner("正在彙整 Top 5 潛力股與換股行動計畫..."):
+                st.session_state["opp_ai_brief"] = generate_ai_swap_brief(
+                    opp_res, api_key=gemini_key
+                )
+        if st.session_state.get("opp_ai_brief"):
+            st.markdown(st.session_state["opp_ai_brief"])
 
 with tab2:
     fig = _build_price_chart(tech_res.df, bundle.symbol, sub_indicator)
