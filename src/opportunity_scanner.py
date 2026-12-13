@@ -48,6 +48,32 @@ class StockOpportunity:
 
 
 @dataclass
+class ShortOpportunity:
+    """單一標的之未來 1~4 週做空獲利潛力與防嘎空進退場計畫。"""
+
+    symbol: str
+    name: str
+    market: str
+    latest_close: float
+    short_score: float  # 0 ~ 100
+    rs_20d_vs_benchmark: float
+    weinstein_stage: str
+    rsi_14: float
+    entry_strategy: str
+    short_stop_loss: float
+    short_stop_pct: float
+    short_target_1: float
+    short_target_2: float
+    short_rr_ratio: float
+    trailing_cover_rule: str
+    smart_money_note: str
+    has_upcoming_event: bool
+    reasons: List[str] = field(default_factory=list)
+    squeeze_warnings: List[str] = field(default_factory=list)
+    short_tag: str = "⚖️ 中性觀望"
+
+
+@dataclass
 class SwapRecommendation:
     """針對手上單一持股的換股或續抱建議。"""
 
@@ -81,6 +107,7 @@ class OpportunityScanResult:
     swap_recommendations: List[SwapRecommendation]
     scanned_count: int
     failed_symbols: List[str] = field(default_factory=list)
+    ranked_short_opportunities: List[ShortOpportunity] = field(default_factory=list)
 
 
 def score_1_to_4w_opportunity(
@@ -180,6 +207,104 @@ def score_1_to_4w_opportunity(
     return final_score, highlights, warnings, action_tag
 
 
+def score_1_to_4w_short_opportunity(
+    tech_score: float,
+    weinstein_stage: str,
+    rs_20d: float,
+    smart_money_score: float,
+    news_score: float,
+    rsi_14: float,
+    has_upcoming_event: bool = False,
+    etf_status: str = "",
+) -> Tuple[float, List[str], List[str], str]:
+    """結合技術弱勢、第四階段、相對大盤弱勢、籌碼賣壓與防嘎空條件計算 1~4 週做空分數 (0~100)。"""
+    reasons: List[str] = []
+    squeeze_warnings: List[str] = []
+
+    base = (100.0 - float(tech_score)) * 0.45 + 15.0
+
+    # 1. 溫斯坦階段循環（做空核心）
+    if "第四階段" in weinstein_stage:
+        stage_adj = 20.0
+        reasons.append("處於溫斯坦第四階段（空頭下跌期），均線下彎壓制")
+    elif "第三階段" in weinstein_stage:
+        stage_adj = 8.0
+        reasons.append("處於第三階段做頭／高檔洗盤期，動能轉弱")
+    elif "第一階段" in weinstein_stage:
+        stage_adj = -10.0
+        squeeze_warnings.append("處於第一階段築底期，下檔空間有限且易反彈")
+    else:
+        stage_adj = -28.0
+        squeeze_warnings.append("處於第二階段多頭上升期，逆勢放空極易遭嘎空")
+
+    # 2. 20 日相對大盤弱勢 (RS)
+    if rs_20d <= -8.0:
+        rs_adj = 12.0
+        reasons.append(f"近 20 日顯著弱於大盤 ({rs_20d:+.1f}%)，資金撤離明顯")
+    elif rs_20d <= -3.0:
+        rs_adj = 7.0
+        reasons.append(f"近 20 日落後大盤 ({rs_20d:+.1f}%)")
+    elif rs_20d >= 3.0:
+        rs_adj = -12.0
+        squeeze_warnings.append(f"近 20 日強於大盤 ({rs_20d:+.1f}%)，不可逆勢空強勢股")
+    else:
+        rs_adj = 0.0
+
+    # 3. 聰明錢籌碼賣壓
+    if smart_money_score <= -6.0:
+        sm_adj = 10.0
+        reasons.append("法人／量價呈現積極流出賣超")
+    elif smart_money_score <= -3.0:
+        sm_adj = 5.0
+        reasons.append("近期法人／量價動能偏弱調節")
+    elif smart_money_score >= 6.0:
+        sm_adj = -10.0
+        squeeze_warnings.append("法人／量價積極吸籌，放空易遇買盤護盤")
+    else:
+        sm_adj = 0.0
+
+    # 4. 消息面偏空加成
+    news_adj = (50.0 - float(news_score)) * 0.25
+    if news_score <= 40.0:
+        reasons.append(f"消息面偏空（{news_score:.0f}/100）")
+    elif news_score >= 65.0:
+        squeeze_warnings.append(f"近期消息面偏多（{news_score:.0f}/100），慎防利多嘎空")
+
+    # 5. ETF 被動賣壓加成
+    etf_adj = 0.0
+    if "剔除踩踏" in etf_status:
+        etf_adj = 10.0
+        reasons.append("面臨高股息 ETF 剔除被動賣壓")
+    elif "倒貨風險" in etf_status:
+        etf_adj = 6.0
+        reasons.append("處於 ETF 季調生效前夕主力倒貨風險期")
+
+    # 6. 防嘎空與過跌保護
+    guard_adj = 0.0
+    if rsi_14 <= 25.0:
+        guard_adj -= 12.0
+        squeeze_warnings.append(f"RSI 僅 {rsi_14:.1f}（≤25 嚴重超賣），勿追空地板，應等反彈無力再空")
+    if has_upcoming_event:
+        guard_adj -= 15.0
+        squeeze_warnings.append("未來 3 天內有除權息／財報事件，慎防強制回補與跳空嘎空")
+
+    raw_score = base + stage_adj + rs_adj + sm_adj + news_adj + etf_adj + guard_adj
+    final_score = round(max(0.0, min(100.0, raw_score)), 1)
+
+    if "第二階段" in weinstein_stage or final_score < 45.0:
+        short_tag = "🚫 不適合做空"
+    elif has_upcoming_event or rsi_14 <= 25.0:
+        short_tag = "⏳ 謹防嘎空／待反彈"
+    elif final_score >= 68.0 and ("第四階段" in weinstein_stage or "第三階段" in weinstein_stage):
+        short_tag = "🐻 優先放空候選"
+    elif final_score >= 58.0:
+        short_tag = "👀 空方觀察名單"
+    else:
+        short_tag = "⚖️ 中性觀望"
+
+    return final_score, reasons, squeeze_warnings, short_tag
+
+
 def _compute_20d_return(df: pd.DataFrame) -> Optional[float]:
     """計算近 20 個交易日累積漲跌幅 (%)。"""
     if df is None or df.empty or len(df) < 2:
@@ -214,8 +339,8 @@ def _evaluate_single_symbol(
     symbol: str,
     benchmark_returns: Dict[str, float],
     include_backtest: bool = False,
-) -> Optional[StockOpportunity]:
-    """擷取並計算單一標的之 1~4 週波段潛力指標。"""
+) -> Optional[Tuple[StockOpportunity, ShortOpportunity]]:
+    """擷取並計算單一標的之 1~4 週多空波段潛力指標。"""
     bundle = fetch_stock_bundle(symbol, period="1y")
     if bundle is None or bundle.history.empty:
         return None
@@ -296,7 +421,7 @@ def _evaluate_single_symbol(
         except Exception:
             bt_wr = None
 
-    return StockOpportunity(
+    long_op = StockOpportunity(
         symbol=bundle.symbol,
         name=str(bundle.info.get("name", bundle.symbol)),
         market=bundle.market,
@@ -318,6 +443,66 @@ def _evaluate_single_symbol(
         warnings=warnings,
         action_tag=action_tag,
     )
+
+    last_row = tech.df.iloc[-1]
+    rsi_14 = float(last_row["RSI_14"])
+    sma10 = float(last_row["SMA_10"])
+    sma20 = float(last_row["SMA_20"])
+    atr = tech.atr_14 if tech.atr_14 > 0 else tech.latest_close * 0.02
+
+    short_score, short_reasons, squeeze_warns, short_tag = score_1_to_4w_short_opportunity(
+        tech_score=tech.score,
+        weinstein_stage=tech.weinstein_stage,
+        rs_20d=rs_20d,
+        smart_money_score=smart_score,
+        news_score=news.overall_score,
+        rsi_14=rsi_14,
+        has_upcoming_event=ev_info["has_upcoming_event"],
+        etf_status=etf_status,
+    )
+
+    if rsi_14 <= 28.0:
+        entry_strat = f"短線過跌 (RSI {rsi_14:.1f})，等反彈測試 10MA ({sma10:,.2f}) 無力再放空"
+    else:
+        entry_strat = f"反彈遇 20MA ({sma20:,.2f}) 反壓不過，或跌破前低 ({tech.key_swing_low:,.2f}) 放空"
+
+    if tech.resistance_20d > tech.latest_close:
+        raw_short_stop = max(
+            tech.latest_close * 1.03,
+            min(tech.resistance_20d * 1.01, tech.latest_close + 2.0 * atr),
+        )
+    else:
+        raw_short_stop = max(tech.latest_close * 1.03, tech.latest_close + 2.0 * atr)
+    short_stop = round(raw_short_stop, 2)
+    short_risk = max(0.01, short_stop - tech.latest_close)
+    short_stop_pct = round(short_risk / tech.latest_close * 100.0, 2) if tech.latest_close > 0 else 0.0
+    short_t1 = max(0.01, round(tech.latest_close - 2.0 * short_risk, 2))
+    short_t2 = max(0.01, round(tech.latest_close - 3.0 * short_risk, 2))
+    short_rr = round((tech.latest_close - short_t1) / short_risk, 2)
+
+    short_op = ShortOpportunity(
+        symbol=bundle.symbol,
+        name=str(bundle.info.get("name", bundle.symbol)),
+        market=bundle.market,
+        latest_close=round(tech.latest_close, 2),
+        short_score=short_score,
+        rs_20d_vs_benchmark=rs_20d,
+        weinstein_stage=tech.weinstein_stage,
+        rsi_14=round(rsi_14, 1),
+        entry_strategy=entry_strat,
+        short_stop_loss=short_stop,
+        short_stop_pct=short_stop_pct,
+        short_target_1=short_t1,
+        short_target_2=short_t2,
+        short_rr_ratio=short_rr,
+        trailing_cover_rule=f"收盤站回 10MA ({sma10:,.2f}) 或爆量留長下影線時移動回補",
+        smart_money_note=smart_note,
+        has_upcoming_event=ev_info["has_upcoming_event"],
+        reasons=short_reasons,
+        squeeze_warnings=squeeze_warns,
+        short_tag=short_tag,
+    )
+    return long_op, short_op
 
 
 def generate_swap_recommendations(
@@ -528,6 +713,7 @@ def run_opportunity_and_swap_scan(
     benchmark_returns = _fetch_benchmark_20d_returns()
 
     eval_map: Dict[str, StockOpportunity] = {}
+    short_map: Dict[str, ShortOpportunity] = {}
     failed_symbols: List[str] = []
     total_tasks = len(all_symbols)
     completed = 0
@@ -545,8 +731,11 @@ def run_opportunity_and_swap_scan(
             try:
                 res = future.result()
                 if res is not None:
-                    eval_map[res.symbol.upper()] = res
-                    eval_map[sym.upper()] = res
+                    long_op, short_op = res
+                    eval_map[long_op.symbol.upper()] = long_op
+                    eval_map[sym.upper()] = long_op
+                    short_map[short_op.symbol.upper()] = short_op
+                    short_map[sym.upper()] = short_op
                 else:
                     failed_symbols.append(sym)
             except Exception:
@@ -557,8 +746,15 @@ def run_opportunity_and_swap_scan(
     for op in eval_map.values():
         unique_evals[op.symbol.upper()] = op
 
+    unique_shorts: Dict[str, ShortOpportunity] = {}
+    for sop in short_map.values():
+        unique_shorts[sop.symbol.upper()] = sop
+
     ranked_all = sorted(
         unique_evals.values(), key=lambda x: x.potential_score, reverse=True
+    )
+    ranked_short_all = sorted(
+        unique_shorts.values(), key=lambda x: x.short_score, reverse=True
     )
     for top_op in ranked_all[:8]:
         try:
@@ -605,6 +801,7 @@ def run_opportunity_and_swap_scan(
         swap_recommendations=swap_recs,
         scanned_count=len(unique_evals),
         failed_symbols=failed_symbols,
+        ranked_short_opportunities=ranked_short_all,
     )
 
 

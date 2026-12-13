@@ -19,6 +19,11 @@ from src.batch_scanner import (
 from src.config import DEFAULT_WATCHLIST, FAMOUS_INVESTORS_13F, SCANNER_UNIVERSE
 from src.decision import evaluate_profit_potential
 from src.event_guard import check_stock_upcoming_events
+from src.guides import (
+    BEGINNER_STOCK_GUIDE,
+    CHART_READING_GUIDE,
+    SHORT_SELLING_GUIDE,
+)
 from src.guru_tracker import (
     check_guru_matches_for_stock,
     fetch_investor_13f,
@@ -404,10 +409,10 @@ else:
     m5.metric("長期獲利評分", f"{assessment.long_term_score} / 100")
 
 # --- 分頁內容 ---
-tab1, tab_opp, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(
+tab1, tab_opp, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab_guide = st.tabs(
     [
         "📊 綜合獲利判斷",
-        "🎯 1~4週選股與換股",
+        "🎯 1~4週多空選股與換股",
         "📈 線圖與技術分析",
         "📰 消息面與情緒",
         "🏆 名人選股與籌碼追蹤",
@@ -416,6 +421,7 @@ tab1, tab_opp, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9 = st.tabs(
         "💼 持股帳本與進退場裁判",
         "⏰ 批次掃描與推播",
         "📒 交易日誌與復盤",
+        "🎓 新手看盤與做空教學",
     ]
 )
 
@@ -681,6 +687,52 @@ with tab_opp:
                         st.write("⚠️ 風險提醒：" + "；".join(op.warnings))
                     st.write("")
 
+        st.divider()
+        st.markdown("#### 🐻 未來 1~4 週做空獲利前 10 名排行與進退場矩陣")
+        st.caption(
+            "依據溫斯坦第四階段空頭結構、20 日相對大盤弱勢 (RS)、三大法人／量價流出與避開 RSI ≤ 25 地板追空及 3 天除權息強制回補所篩選之做空候選排行。"
+        )
+        short_top10 = (opp_res.ranked_short_opportunities or [])[:10]
+        if short_top10:
+            short_df = pd.DataFrame(
+                [
+                    {
+                        "做空排名": idx + 1,
+                        "代碼": sop.symbol,
+                        "名稱": sop.name[:14],
+                        "做空潛力分": sop.short_score,
+                        "做空標籤": sop.short_tag,
+                        "20日相對大盤": f"{sop.rs_20d_vs_benchmark:+.1f}%",
+                        "溫斯坦階段": sop.weinstein_stage.split("（")[0],
+                        "RSI(14)": sop.rsi_14,
+                        "現價": sop.latest_close,
+                        "建議進場放空策略": sop.entry_strategy,
+                        "強制防嘎空停損": f"{sop.short_stop_loss:,.2f} (+{sop.short_stop_pct:.1f}%)",
+                        "目標回補價 (T1/T2)": f"{sop.short_target_1:,.2f} / {sop.short_target_2:,.2f}",
+                        "盈虧比": f"{sop.short_rr_ratio:.2f}:1",
+                        "移動回補線": sop.trailing_cover_rule,
+                        "籌碼與量能": sop.smart_money_note,
+                    }
+                    for idx, sop in enumerate(short_top10)
+                ]
+            )
+            st.dataframe(short_df, use_container_width=True, hide_index=True)
+
+            with st.expander("🛡️ 查看前 5 名做空標的之做空依據與防嘎空警示"):
+                for sop in short_top10[:5]:
+                    st.markdown(f"**{sop.symbol} — {sop.name}**（做空 `{sop.short_score}` 分｜{sop.short_tag}）")
+                    if sop.reasons:
+                        st.write("📉 做空依據：" + "；".join(sop.reasons))
+                    if sop.squeeze_warnings:
+                        st.write("🚨 防嘎空／禁忌提醒：" + "；".join(sop.squeeze_warnings))
+                    st.write(f"🎯 進場：{sop.entry_strategy} ｜ 停損：`{sop.short_stop_loss:,.2f}` ｜ 移動回補：{sop.trailing_cover_rule}")
+                    st.write("")
+        else:
+            st.info("暫無做空候選資料。")
+
+        with st.expander("📖 為什麼可以做空？做空獲利原理與安全進退場教學"):
+            st.markdown(SHORT_SELLING_GUIDE)
+
         if opp_res.failed_symbols:
             st.caption(f"以下代碼本次無法取得資料已自動略過：{', '.join(opp_res.failed_symbols)}")
 
@@ -699,6 +751,10 @@ with tab2:
 
     st.markdown("### 技術訊號明細")
     st.dataframe(pd.DataFrame(tech_res.signals), use_container_width=True, hide_index=True)
+
+    st.divider()
+    with st.expander("📖 線圖分析怎麼看？K 線、均線、布林通道與副圖指標教學", expanded=True):
+        st.markdown(CHART_READING_GUIDE)
 
 with tab3:
     n1, n2, n3 = st.columns(3)
@@ -1389,3 +1445,21 @@ with tab9:
                 delete_trade(int(del_id))
                 st.success(f"已刪除交易 #{del_id}")
                 st.rerun()
+
+with tab_guide:
+    st.markdown("### 🎓 新手看盤指南、線圖判讀與做空進退場全攻略")
+    st.caption("專為從零開始或想建立交易紀律的投資人設計，手把手教您怎麼看這套系統並安全執行多空操作。")
+
+    g_tab1, g_tab2, g_tab3 = st.tabs(
+        [
+            "🌱 新手如何觀察股票 (5 步驟 SOP)",
+            "📈 線圖分析怎麼看",
+            "🐻 為什麼可以做空 & 進退場教學",
+        ]
+    )
+    with g_tab1:
+        st.markdown(BEGINNER_STOCK_GUIDE)
+    with g_tab2:
+        st.markdown(CHART_READING_GUIDE)
+    with g_tab3:
+        st.markdown(SHORT_SELLING_GUIDE)

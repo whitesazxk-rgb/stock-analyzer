@@ -33,6 +33,7 @@ from src.opportunity_scanner import (
     StockOpportunity,
     generate_swap_recommendations,
     score_1_to_4w_opportunity,
+    score_1_to_4w_short_opportunity,
 )
 from src.technical import analyze_technicals
 from src.trade_gate import (
@@ -535,3 +536,51 @@ def test_swap_recommendations_logic():
         [weak_hold], meta, [best_cand], risk_light="紅燈", is_over_exposed=False
     )
     assert recs_red[0].verdict == "🔴 建議賣出轉現金"
+
+
+def test_short_opportunity_1_to_4w_scoring():
+    # 1. 第四階段空頭＋弱於大盤 -8%＋法人賣超＋消息偏空＋正常 RSI -> 高分優先放空
+    sc_high, reasons, warns, tag = score_1_to_4w_short_opportunity(
+        tech_score=25.0,
+        weinstein_stage="第四階段（下跌期）",
+        rs_20d=-8.5,
+        smart_money_score=-8.0,
+        news_score=30.0,
+        rsi_14=42.0,
+        has_upcoming_event=False,
+        etf_status="",
+    )
+    assert sc_high >= 80.0
+    assert tag == "🐻 優先放空候選"
+    assert len(reasons) >= 3
+    assert warns == []
+
+    # 2. 第二階段多頭強勢股 -> 低分不適合做空
+    sc_low, _, warns_bull, tag_bull = score_1_to_4w_short_opportunity(
+        tech_score=80.0,
+        weinstein_stage="第二階段（上升期）",
+        rs_20d=6.0,
+        smart_money_score=8.0,
+        news_score=70.0,
+        rsi_14=62.0,
+        has_upcoming_event=False,
+        etf_status="",
+    )
+    assert sc_low < 20.0
+    assert tag_bull == "🚫 不適合做空"
+    assert len(warns_bull) >= 2
+
+    # 3. RSI <= 25 超賣＋除權息/財報事件 -> 觸發防嘎空／強制回補警告
+    sc_warn, _, warns_sq, tag_sq = score_1_to_4w_short_opportunity(
+        tech_score=25.0,
+        weinstein_stage="第四階段（下跌期）",
+        rs_20d=-8.5,
+        smart_money_score=-8.0,
+        news_score=30.0,
+        rsi_14=22.0,
+        has_upcoming_event=True,
+        etf_status="",
+    )
+    assert tag_sq == "⏳ 謹防嘎空／待反彈"
+    assert sc_warn < sc_high
+    assert len(warns_sq) >= 2
