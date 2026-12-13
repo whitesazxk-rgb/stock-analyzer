@@ -1,6 +1,7 @@
 """股票自動分析儀表板（線圖技術分析、消息面、名人選股追蹤、短長期獲利判斷）。"""
 
 from datetime import date
+import importlib
 import json
 import os
 
@@ -19,12 +20,13 @@ from src.batch_scanner import (
 from src.config import DEFAULT_WATCHLIST, FAMOUS_INVESTORS_13F, SCANNER_UNIVERSE
 from src.decision import evaluate_profit_potential
 from src.event_guard import check_stock_upcoming_events
-from src.guides import (
-    BEGINNER_STOCK_GUIDE,
-    CHART_READING_GUIDE,
-    REBOUND_TRADING_GUIDE,
-    SHORT_SELLING_GUIDE,
-)
+from src import guides as _guides
+
+_guides = importlib.reload(_guides)
+BEGINNER_STOCK_GUIDE = _guides.BEGINNER_STOCK_GUIDE
+CHART_READING_GUIDE = _guides.CHART_READING_GUIDE
+REBOUND_TRADING_GUIDE = getattr(_guides, "REBOUND_TRADING_GUIDE", "")
+SHORT_SELLING_GUIDE = _guides.SHORT_SELLING_GUIDE
 from src.guru_tracker import (
     check_guru_matches_for_stock,
     fetch_investor_13f,
