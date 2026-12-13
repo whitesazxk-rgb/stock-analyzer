@@ -35,6 +35,7 @@ from src.opportunity_scanner import (
     score_1_to_4w_opportunity,
     score_1_to_4w_short_opportunity,
 )
+from src.rebound_radar import analyze_rebound_setup, detect_downside_gaps
 from src.technical import analyze_technicals
 from src.trade_gate import (
     evaluate_entry_gate,
@@ -584,3 +585,72 @@ def test_short_opportunity_1_to_4w_scoring():
     assert tag_sq == "⏳ 謹防嘎空／待反彈"
     assert sc_warn < sc_high
     assert len(warns_sq) >= 2
+
+
+def test_detect_downside_gaps():
+    dates = pd.date_range("2026-11-01", periods=10, freq="B")
+    # Day 4 跳空下跌：Day 3 Low=100, Day 4 High=94 -> 未回補缺口 94~100
+    df_unfilled = pd.DataFrame(
+        {
+            "Open": [103.0, 102.0, 101.0, 101.0, 93.0, 92.0, 93.0, 94.0, 95.0, 96.0],
+            "High": [104.0, 103.0, 102.0, 102.0, 94.0, 94.0, 95.0, 96.0, 97.0, 97.0],
+            "Low": [101.0, 100.0, 100.0, 100.0, 91.0, 90.0, 91.0, 92.0, 93.0, 94.0],
+            "Close": [102.0, 101.0, 100.0, 101.0, 92.0, 91.0, 93.0, 94.0, 95.0, 96.0],
+            "Volume": np.full(10, 10000),
+        },
+        index=dates,
+    )
+    unfilled, recent_filled = detect_downside_gaps(df_unfilled, lookback=15)
+    assert unfilled is not None
+    assert unfilled.gap_low == 94.0
+    assert unfilled.gap_high == 100.0
+    assert unfilled.filled is False
+    assert recent_filled is None
+
+    # 最後一天大漲 High=101 回補缺口 94~100
+    df_filled = df_unfilled.copy()
+    df_filled.iloc[-1, df_filled.columns.get_loc("High")] = 101.0
+    df_filled.iloc[-1, df_filled.columns.get_loc("Close")] = 100.5
+    unfilled2, recent_filled2 = detect_downside_gaps(df_filled, lookback=15)
+    assert unfilled2 is None
+    assert recent_filled2 is not None
+    assert recent_filled2.filled is True
+    assert recent_filled2.gap_high == 100.0
+
+
+def test_rebound_radar_stages():
+    dates = pd.date_range("2026-10-01", periods=30, freq="B")
+    # 1. 持續急殺破底 -> 禁止接刀
+    crash_close = np.linspace(120, 80, 30)
+    df_crash = pd.DataFrame(
+        {
+            "Open": crash_close + 1.0,
+            "High": crash_close + 1.5,
+            "Low": crash_close - 1.5,
+            "Close": crash_close,
+            "Volume": np.full(30, 10000),
+        },
+        index=dates,
+    )
+    sig_crash = analyze_rebound_setup(df_crash, "TEST", "Test", "TW", 1_000_000)
+    assert "禁止接刀" in sig_crash.rebound_stage
+    assert sig_crash.rebound_score <= 25.0
+
+    # 2. 跌深後 3 天止穩不破低 + 站上 5MA -> 第2階起跑，且半倉風險上限 0.75%
+    base_close = np.concatenate([np.linspace(120, 85, 25), np.array([86, 86.5, 88, 89.5, 91])])
+    df_rebound = pd.DataFrame(
+        {
+            "Open": base_close - 0.5,
+            "High": base_close + 0.8,
+            "Low": base_close - 0.8,
+            "Close": base_close,
+            "Volume": np.concatenate([np.full(27, 10000), np.full(3, 18000)]),
+        },
+        index=dates,
+    )
+    sig_rb = analyze_rebound_setup(df_rebound, "2330.TW", "台積電", "TW", 1_000_000)
+    assert "第2階" in sig_rb.rebound_stage or "第3階" in sig_rb.rebound_stage
+    assert sig_rb.above_ma5 is True
+    assert sig_rb.stop_loss_price < sig_rb.latest_close < sig_rb.target_1
+    # 半倉上限驗證：最多投入 20% = 200,000 元
+    assert sig_rb.suggested_half_shares * sig_rb.latest_close <= 200_000.0 + sig_rb.latest_close

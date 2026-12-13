@@ -22,6 +22,7 @@ from src.event_guard import check_stock_upcoming_events
 from src.guides import (
     BEGINNER_STOCK_GUIDE,
     CHART_READING_GUIDE,
+    REBOUND_TRADING_GUIDE,
     SHORT_SELLING_GUIDE,
 )
 from src.guru_tracker import (
@@ -39,6 +40,7 @@ from src.opportunity_scanner import (
     generate_ai_swap_brief,
     run_opportunity_and_swap_scan,
 )
+from src.rebound_radar import analyze_rebound_setup, scan_market_and_stocks_rebound
 from src.technical import analyze_technicals
 from src.trade_gate import (
     LIGHT_EXPOSURE_LIMITS,
@@ -409,10 +411,11 @@ else:
     m5.metric("長期獲利評分", f"{assessment.long_term_score} / 100")
 
 # --- 分頁內容 ---
-tab1, tab_opp, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab_guide = st.tabs(
+tab1, tab_opp, tab_rebound, tab2, tab3, tab4, tab5, tab6, tab7, tab8, tab9, tab_guide = st.tabs(
     [
         "📊 綜合獲利判斷",
         "🎯 1~4週多空選股與換股",
+        "⚡ 反攻與搶反彈",
         "📈 線圖與技術分析",
         "📰 消息面與情緒",
         "🏆 名人選股與籌碼追蹤",
@@ -745,9 +748,134 @@ with tab_opp:
         if st.session_state.get("opp_ai_brief"):
             st.markdown(st.session_state["opp_ai_brief"])
 
+with tab_rebound:
+    st.markdown("### ⚡ 大盤與個股反攻點偵測 ＋ 跌深搶反彈雷達")
+    st.caption(
+        "專門追蹤「站穩 5 日線 (5MA) ＋ 帶量回補向下跳空缺口」的短線逆勢反攻訊號，自動提供半倉短打股數（單筆風險 ≤ 0.75%）與近 3 日低點硬停損。"
+    )
+
+    rb_c1, rb_c2 = st.columns([2, 1])
+    with rb_c1:
+        rb_pools = st.multiselect(
+            "選擇掃描候選池",
+            options=["台股主流精選", "美股主流精選", "我的自選股 (watchlist)"],
+            default=["台股主流精選", "我的自選股 (watchlist)"],
+            key="rb_pools_select",
+        )
+    with rb_c2:
+        rb_extra = st.text_input(
+            "額外加入標的（逗號分隔，選填）",
+            placeholder="例如：3034, 2408, TSM",
+            key="rb_extra_syms",
+        )
+
+    if st.button("⚡ 一鍵掃描大盤與個股反攻點", type="primary", use_container_width=True, key="btn_run_rebound"):
+        rb_syms = []
+        for pname in rb_pools:
+            if pname == "我的自選股 (watchlist)":
+                rb_syms.extend(load_watchlist())
+            else:
+                rb_syms.extend(SCANNER_UNIVERSE.get(pname, []))
+        if rb_extra.strip():
+            rb_syms.extend([s.strip() for s in rb_extra.split(",") if s.strip()])
+
+        pf_rb = load_portfolio()
+        rb_cap = float(pf_rb.get("total_capital") or total_capital)
+        rb_prog = st.progress(0.0, text="正在掃描大盤與個股跳空缺口與 5MA 站穩狀態...")
+
+        def _rb_prog(done: int, total: int, sym: str) -> None:
+            rb_prog.progress(min(1.0, done / max(1, total)), text=f"正在掃描 `{sym}`（{done}/{total}）...")
+
+        st.session_state["rebound_scan_result"] = scan_market_and_stocks_rebound(
+            symbols=rb_syms,
+            total_capital=rb_cap,
+            progress_callback=_rb_prog,
+        )
+        rb_prog.empty()
+
+    rb_res = st.session_state.get("rebound_scan_result")
+    if rb_res is None:
+        st.info("點擊上方按鈕即可一鍵檢視台指大盤 (`^TWII`)、費半 (`^SOX`) 及個股是否出現「站穩 5MA / 回補缺口」反攻點。")
+    else:
+        st.markdown(f"#### 🧭 大盤反攻溫度計（掃描時間：`{rb_res['generated_at']}`）")
+        bench_list = rb_res.get("market_benchmarks", [])
+        if bench_list:
+            b_cols = st.columns(len(bench_list))
+            for idx, b_sig in enumerate(bench_list):
+                with b_cols[idx]:
+                    st.markdown(f"**{b_sig.name} (`{b_sig.symbol}`)**")
+                    if "第3階" in b_sig.rebound_stage or "第2階" in b_sig.rebound_stage:
+                        st.success(f"{b_sig.rebound_stage}（{b_sig.rebound_score:.0f} 分）")
+                    elif "禁止接刀" in b_sig.rebound_stage:
+                        st.error(f"{b_sig.rebound_stage}（{b_sig.rebound_score:.0f} 分）")
+                    else:
+                        st.info(f"{b_sig.rebound_stage}（{b_sig.rebound_score:.0f} 分）")
+                    st.write(
+                        f"- 最新收盤：`{b_sig.latest_close:,.2f}` ｜ 20MA 乖離：`{b_sig.bias_20d_pct:+.1f}%` ｜ 連站 5MA：`{b_sig.days_above_ma5}` 日\n"
+                        f"- 缺口狀態：{b_sig.gap_status}\n"
+                        f"- 止跌關鍵防守：`{b_sig.stop_loss_price:,.2f}` ｜ 反彈壓力目標：`{b_sig.target_1:,.2f}`"
+                    )
+
+        st.divider()
+        st.markdown("#### 🎯 個股跌深反攻／搶反彈排行（半倉短打 0.75% 風險控管）")
+        stock_sigs = rb_res.get("stock_signals", [])
+        if stock_sigs:
+            rb_df = pd.DataFrame(
+                [
+                    {
+                        "排名": i + 1,
+                        "代碼": s.symbol,
+                        "名稱": s.name[:14],
+                        "反彈分": s.rebound_score,
+                        "反攻階梯": s.rebound_stage,
+                        "20MA乖離": f"{s.bias_20d_pct:+.1f}%",
+                        "RSI(14)": s.rsi_14,
+                        "連站5MA": f"{s.days_above_ma5}日",
+                        "跳空缺口狀態": s.gap_status,
+                        "現價": s.latest_close,
+                        "3日低點停損": f"{s.stop_loss_price:,.2f} (-{s.stop_loss_pct:.1f}%)",
+                        "短打目標(T1/T2)": f"{s.target_1:,.2f} / {s.target_2:,.2f}",
+                        "盈虧比": f"{s.rebound_rr_ratio:.2f}:1",
+                        "半倉建議股數": f"{s.suggested_half_shares:,}",
+                    }
+                    for i, s in enumerate(stock_sigs)
+                ]
+            )
+            st.dataframe(rb_df, use_container_width=True, hide_index=True)
+
+            with st.expander("🔍 查看前 5 名反攻雷達標的詳細判讀與風控建議"):
+                for s in stock_sigs[:5]:
+                    st.markdown(f"**{s.symbol} — {s.name}**（{s.rebound_stage}｜`{s.rebound_score}` 分）")
+                    st.write(f"📌 操作建議：{s.action_advice}")
+                    if s.reasons:
+                        st.write("✨ 支撐依據：" + "；".join(s.reasons))
+                    if s.warnings:
+                        st.write("⚠️ 風險警告：" + "；".join(s.warnings))
+                    st.write("")
+
+        if rb_res.get("failed_symbols"):
+            st.caption(f"以下代碼本次無法取得資料已略過：{', '.join(rb_res['failed_symbols'])}")
+
+    st.divider()
+    with st.expander("📖 反攻點怎麼看？5MA、回補缺口與搶反彈鐵律教學"):
+        st.markdown(REBOUND_TRADING_GUIDE)
+
 with tab2:
     fig = _build_price_chart(tech_res.df, bundle.symbol, sub_indicator)
     st.plotly_chart(fig, use_container_width=True)
+
+    cur_rb = analyze_rebound_setup(
+        df=bundle.history,
+        symbol=bundle.symbol,
+        name=str(bundle.info.get("name", bundle.symbol)),
+        market=bundle.market,
+        total_capital=float(total_capital),
+    )
+    st.info(
+        f"**⚡ 反攻與跳空缺口即時偵測**：{cur_rb.rebound_stage} ｜ "
+        f"20MA 乖離 `{cur_rb.bias_20d_pct:+.1f}%` ｜ 連站 5MA `{cur_rb.days_above_ma5}` 日 ｜ "
+        f"缺口狀態：{cur_rb.gap_status}"
+    )
 
     st.markdown("### 技術訊號明細")
     st.dataframe(pd.DataFrame(tech_res.signals), use_container_width=True, hide_index=True)
@@ -1450,11 +1578,12 @@ with tab_guide:
     st.markdown("### 🎓 新手看盤指南、線圖判讀與做空進退場全攻略")
     st.caption("專為從零開始或想建立交易紀律的投資人設計，手把手教您怎麼看這套系統並安全執行多空操作。")
 
-    g_tab1, g_tab2, g_tab3 = st.tabs(
+    g_tab1, g_tab2, g_tab3, g_tab4 = st.tabs(
         [
             "🌱 新手如何觀察股票 (5 步驟 SOP)",
             "📈 線圖分析怎麼看",
             "🐻 為什麼可以做空 & 進退場教學",
+            "⚡ 反攻點與搶反彈教學",
         ]
     )
     with g_tab1:
@@ -1463,3 +1592,5 @@ with tab_guide:
         st.markdown(CHART_READING_GUIDE)
     with g_tab3:
         st.markdown(SHORT_SELLING_GUIDE)
+    with g_tab4:
+        st.markdown(REBOUND_TRADING_GUIDE)
