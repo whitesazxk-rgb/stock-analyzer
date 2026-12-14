@@ -1,5 +1,6 @@
 """核心分析邏輯與本地快取單元測試。"""
 
+from datetime import datetime
 import os
 import tempfile
 
@@ -54,6 +55,13 @@ from src.trade_journal import (
     delete_trade,
     list_trades,
     log_closed_trade,
+)
+from src.tw_realtime import (
+    RealtimeQuote,
+    get_tw_market_status,
+    merge_realtime_into_history,
+    parse_twse_mis_item,
+    to_twse_mis_channel,
 )
 from src.tw_strategy import calculate_position_sizing, evaluate_etf_rebalance
 from src.twse_data import classify_sector_status
@@ -818,3 +826,120 @@ def test_resilient_leader_and_multi_bottom():
     sig = analyze_rebound_setup(df, "2330.TW", "台積電", "TW", 1_000_000, market_weak=True)
     assert sig.is_resilient_leader is True
     assert any("抗跌領頭羊" in r for r in sig.reasons)
+
+
+def test_twse_mis_channel_and_parser():
+    assert to_twse_mis_channel("^TWII") == "tse_t00.tw"
+    assert to_twse_mis_channel("2330.TW") == "tse_2330.tw"
+    assert to_twse_mis_channel("2330") == "tse_2330.tw"
+    assert to_twse_mis_channel("6488.TWO") == "otc_6488.tw"
+    assert to_twse_mis_channel("NVDA") is None
+
+    # 正常盤中成交解析與五檔買賣
+    item = {
+        "n": "台積電",
+        "z": "1065.0000",
+        "y": "1050.0000",
+        "o": "1055.0000",
+        "h": "1070.0000",
+        "l": "1050.0000",
+        "v": "15234",
+        "b": "1060.0_1055.0_1050.0_",
+        "g": "120_85_200_",
+        "a": "1065.0_1070.0_",
+        "f": "45_90_",
+        "d": "20261214",
+        "t": "09:15:30",
+    }
+    q = parse_twse_mis_item(item, "2330.TW")
+    assert q is not None
+    assert q.price == 1065.0
+    assert q.change == 15.0
+    assert q.volume_lots == 15234
+    assert q.trade_date == "2026-12-14"
+    assert q.is_estimated is False
+    assert q.best_bids[0] == (1060.0, 120)
+    assert q.best_asks[0] == (1065.0, 45)
+
+    # 試撮或暫無成交 (z="-") 退回買賣一檔均價
+    item_est = dict(item)
+    item_est["z"] = "-"
+    item_est["b"] = "1060.0_"
+    item_est["a"] = "1064.0_"
+    q_est = parse_twse_mis_item(item_est, "2330.TW")
+    assert q_est is not None
+    assert q_est.price == 1062.0
+    assert q_est.is_estimated is True
+
+
+def test_merge_realtime_into_history():
+    dates = pd.date_range("2026-12-10", periods=3, freq="B")  # Thu, Fri, Mon(12/14)
+    df = pd.DataFrame(
+        {
+            "Open": [1000.0, 1020.0, 1040.0],
+            "High": [1015.0, 1030.0, 1045.0],
+            "Low": [995.0, 1010.0, 1035.0],
+            "Close": [1010.0, 1025.0, 1042.0],
+            "Volume": [10_000_000.0, 11_000_000.0, 5_000_000.0],
+        },
+        index=dates,
+    )
+    # 同日更新 (2026-12-14)
+    q_same = RealtimeQuote(
+        symbol="2330.TW",
+        name="台積電",
+        price=1055.0,
+        prev_close=1025.0,
+        change=30.0,
+        change_pct=2.93,
+        open_price=1040.0,
+        high_price=1058.0,
+        low_price=1032.0,
+        volume_lots=12500,
+        trade_date="2026-12-14",
+    )
+    merged_same = merge_realtime_into_history(df, q_same)
+    assert len(merged_same) == 3
+    assert merged_same["Close"].iloc[-1] == 1055.0
+    assert merged_same["High"].iloc[-1] == 1058.0
+    assert merged_same["Low"].iloc[-1] == 1032.0
+    assert merged_same["Volume"].iloc[-1] == 12_500_000.0
+
+    # 跨日新增今日 K 棒 (2026-12-15)
+    q_next = RealtimeQuote(
+        symbol="2330.TW",
+        name="台積電",
+        price=1068.0,
+        prev_close=1055.0,
+        change=13.0,
+        change_pct=1.23,
+        open_price=1060.0,
+        high_price=1072.0,
+        low_price=1058.0,
+        volume_lots=8000,
+        trade_date="2026-12-15",
+    )
+    merged_next = merge_realtime_into_history(merged_same, q_next)
+    assert len(merged_next) == 4
+    assert merged_next["Close"].iloc[-1] == 1068.0
+    assert merged_next["Volume"].iloc[-1] == 8_000_000.0
+
+
+def test_tw_market_status_hours():
+    # 2026-12-14 為週一
+    s_open = get_tw_market_status(datetime(2026, 12, 14, 9, 15, 0))
+    assert s_open["is_open"] is True
+    assert s_open["is_premarket"] is False
+
+    s_pre = get_tw_market_status(datetime(2026, 12, 14, 8, 45, 0))
+    assert s_pre["is_open"] is False
+    assert s_pre["is_premarket"] is True
+
+    s_closed = get_tw_market_status(datetime(2026, 12, 14, 14, 30, 0))
+    assert s_closed["is_open"] is False
+    assert s_closed["is_premarket"] is False
+
+    # 2026-12-12 為週六
+    s_weekend = get_tw_market_status(datetime(2026, 12, 12, 10, 0, 0))
+    assert s_weekend["is_open"] is False
+    assert s_weekend["is_premarket"] is False

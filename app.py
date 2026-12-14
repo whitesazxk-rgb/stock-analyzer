@@ -32,7 +32,17 @@ from src.guru_tracker import (
     fetch_investor_13f,
     fetch_tw_institutional_flows,
 )
-from src.market_data import fetch_stock_bundle
+from src import tw_realtime as _tw_realtime
+
+_tw_realtime = importlib.reload(_tw_realtime)
+fetch_intraday_5m = _tw_realtime.fetch_intraday_5m
+fetch_tw_realtime_quotes = _tw_realtime.fetch_tw_realtime_quotes
+get_tw_market_status = _tw_realtime.get_tw_market_status
+
+from src import market_data as _market_data
+
+_market_data = importlib.reload(_market_data)
+fetch_stock_bundle = _market_data.fetch_stock_bundle
 from src.news_analysis import fetch_and_analyze_news
 from src.news_sentiment_monitor import (
     evaluate_market_extreme_signal,
@@ -345,6 +355,26 @@ with st.sidebar:
     )
 
     st.divider()
+    st.subheader("⏱️ 台股盤中即時看盤設定")
+    auto_live_refresh = st.toggle(
+        "啟用盤中自動即時更新",
+        value=True,
+        key="tw_auto_live_toggle",
+        help="台股交易時段 (09:00~13:30) 自動定時抓取 TWSE MIS 即時報價，休市時自動暫停。",
+    )
+    refresh_sec_val = st.segmented_control(
+        "自動更新頻率",
+        options=[10, 15, 30, 60],
+        default=15,
+        format_func=lambda s: f"{s} 秒",
+        key="tw_refresh_sec",
+    )
+    refresh_sec = int(refresh_sec_val) if refresh_sec_val else 15
+    if st.button("🔄 立即強制刷新最新報價", width="stretch", key="btn_force_refresh_quote"):
+        st.session_state["force_refresh_once"] = True
+        st.rerun()
+
+    st.divider()
     st.subheader("🤖 Gemini AI 設定（選填）")
     gemini_key = st.text_input(
         "Gemini API Key",
@@ -352,7 +382,7 @@ with st.sidebar:
         help="留空仍可使用純量化規則與關鍵字分析；填入後可啟用 AI 綜合研究報告。",
     )
 
-    run_btn = st.button("🚀 開始自動分析", type="primary", use_container_width=True)
+    run_btn = st.button("🚀 開始自動分析", type="primary", width="stretch")
     st.divider()
     st.caption(
         "⚠️ 免責聲明：本系統僅供程式化資料整理與研究參考，不構成任何投資買賣建議，投資前請審慎評估自身風險。"
@@ -368,8 +398,13 @@ if not target_symbol:
 if run_btn or "last_analyzed" not in st.session_state or st.session_state["last_analyzed"] != (target_symbol, selected_period):
     st.session_state["last_analyzed"] = (target_symbol, selected_period)
 
+force_refresh_now = bool(st.session_state.pop("force_refresh_once", False)) or bool(run_btn)
 with st.spinner(f"正在擷取 {target_symbol} 行情、新聞與籌碼資料..."):
-    bundle = fetch_stock_bundle(target_symbol, period=selected_period)
+    bundle = fetch_stock_bundle(
+        target_symbol,
+        period=selected_period,
+        force_refresh=force_refresh_now,
+    )
 
 if bundle is None:
     st.error(f"找不到 `{target_symbol}` 的行情資料，請確認代碼是否正確（例如大盤可輸入 `大盤`、`台指`、`^TWII`，台股如 `2330` 或 `2330.TW`，美股如 `NVDA`）。")
@@ -439,6 +474,117 @@ if bundle.market == "TW":
         risk_pct=float(risk_pct),
     )
 
+# --- 頂部台股盤中即時看盤看板 (@st.fragment 自動局部刷新) ---
+tw_now_status = get_tw_market_status()
+fragment_run_every = (
+    refresh_sec
+    if (auto_live_refresh and (tw_now_status["is_open"] or tw_now_status["is_premarket"]))
+    else None
+)
+
+
+@st.fragment(run_every=fragment_run_every)
+def _render_tw_realtime_panel(active_symbol: str, active_market: str) -> None:
+    st_now = get_tw_market_status()
+    focus_sym = (
+        active_symbol.upper()
+        if (active_market == "TW" and active_symbol.upper() != "^TWII")
+        else "2330.TW"
+    )
+    watch_syms = ["^TWII", focus_sym]
+    quotes = fetch_tw_realtime_quotes(watch_syms)
+    idx_q = quotes.get("^TWII")
+    focus_q = quotes.get(focus_sym)
+
+    with st.container(border=True):
+        top_c1, top_c2 = st.columns([3, 1], vertical_alignment="center")
+        with top_c1:
+            mode_note = (
+                f"每 {refresh_sec} 秒自動更新"
+                if (auto_live_refresh and (st_now["is_open"] or st_now["is_premarket"]))
+                else ("盤中自動更新已暫停" if (st_now["is_open"] or st_now["is_premarket"]) else "休市期間不自動輪詢")
+            )
+            src_note = focus_q.source if focus_q else (idx_q.source if idx_q else "暫無資料")
+            qtime_note = (focus_q.quote_time if focus_q and focus_q.quote_time else (idx_q.quote_time if idx_q else ""))
+            st.markdown(
+                f"**{st_now['label']}** ｜ 台北時間 `{st_now['taipei_time']}` ｜ "
+                f"來源：`{src_note}`"
+                + (f"（成交時間 `{qtime_note}`）" if qtime_note else "")
+                + f" ｜ _{mode_note}_"
+            )
+        with top_c2:
+            if st.button(
+                "⚡ 同步即時價至全頁分析",
+                width="stretch",
+                key="btn_sync_live_to_page",
+            ):
+                st.session_state["force_refresh_once"] = True
+                st.rerun(scope="app")
+
+        rm1, rm2, rm3, rm4 = st.columns(4)
+        if idx_q is not None:
+            rm1.metric(
+                "加權指數 (^TWII)",
+                f"{idx_q.price:,.2f}",
+                f"{idx_q.change:+.2f} ({idx_q.change_pct:+.2f}%)",
+            )
+        else:
+            rm1.metric("加權指數 (^TWII)", "暫無報價", None)
+
+        if focus_q is not None:
+            rm2.metric(
+                f"{focus_q.name[:10]} ({focus_q.symbol})",
+                f"{focus_q.price:,.2f}",
+                f"{focus_q.change:+.2f} ({focus_q.change_pct:+.2f}%)",
+            )
+            rm3.metric(
+                "今日開盤 / 區間",
+                f"{focus_q.open_price:,.2f}",
+                f"高 {focus_q.high_price:,.2f} / 低 {focus_q.low_price:,.2f}",
+                delta_color="off",
+            )
+            rm4.metric(
+                "今日累計成交量",
+                f"{focus_q.volume_lots:,} 張",
+                f"昨收 {focus_q.prev_close:,.2f}",
+                delta_color="off",
+            )
+        else:
+            rm2.metric(focus_sym, "暫無報價", None)
+            rm3.metric("今日開盤 / 區間", "-", None)
+            rm4.metric("今日累計成交量", "-", None)
+
+        if focus_q is not None and (focus_q.best_bids or focus_q.best_asks):
+            with st.expander("📊 查看即時五檔委買／委賣與內外盤力道"):
+                bid_total = sum(v for _, v in focus_q.best_bids)
+                ask_total = sum(v for _, v in focus_q.best_asks)
+                ratio_txt = (
+                    f"委買五檔合計 `{bid_total:,}` 張 vs 委賣五檔合計 `{ask_total:,}` 張"
+                    + (
+                        "（🟢 委買掛單較積極）"
+                        if bid_total > ask_total * 1.1
+                        else ("（🔴 委賣掛單較沉重）" if ask_total > bid_total * 1.1 else "（⚪ 買賣力道均衡）")
+                    )
+                )
+                st.caption(ratio_txt)
+                rows_5 = []
+                for idx_lv in range(5):
+                    bp, bv = focus_q.best_bids[idx_lv] if idx_lv < len(focus_q.best_bids) else (None, None)
+                    ap, av = focus_q.best_asks[idx_lv] if idx_lv < len(focus_q.best_asks) else (None, None)
+                    rows_5.append(
+                        {
+                            "檔位": f"第 {idx_lv + 1} 檔",
+                            "委買量(張)": f"{bv:,}" if bv is not None else "-",
+                            "委買價": f"{bp:,.2f}" if bp is not None else "-",
+                            "委賣價": f"{ap:,.2f}" if ap is not None else "-",
+                            "委賣量(張)": f"{av:,}" if av is not None else "-",
+                        }
+                    )
+                st.dataframe(pd.DataFrame(rows_5), width="stretch", hide_index=True)
+
+
+_render_tw_realtime_panel(bundle.symbol, bundle.market)
+
 # --- 頂部摘要指標列 ---
 latest_row = tech_res.df.iloc[-1]
 prev_row = tech_res.df.iloc[-2] if len(tech_res.df) >= 2 else latest_row
@@ -446,6 +592,10 @@ chg = float(latest_row["Close"] - prev_row["Close"])
 chg_pct = (chg / float(prev_row["Close"]) * 100) if float(prev_row["Close"]) else 0.0
 
 st.subheader(f"{bundle.info.get('name', bundle.symbol)} (`{bundle.symbol}`)")
+if bundle.info.get("live_quote_time"):
+    st.caption(
+        f"⚡ 已同步盤中最新價格（來源：{bundle.info.get('live_quote_source', '')} ｜ 時間：{bundle.info.get('live_quote_time', '')}）"
+    )
 m1, m2, m3, m4, m5 = st.columns(5)
 m1.metric("最新收盤價", f"{tech_res.latest_close:,.2f} {bundle.info.get('currency', '')}", f"{chg:+.2f} ({chg_pct:+.2f}%)")
 m2.metric("技術面評分", f"{tech_res.score} / 100")
@@ -956,6 +1106,47 @@ with tab2:
     )
     fig = _build_price_chart(tech_res.df, bundle.symbol, sub_indicator, rebound_sig=cur_rb)
     st.plotly_chart(fig, use_container_width=True)
+
+    if st.toggle("⚡ 展開今日盤中 5 分 K 與均價線 (VWAP)", value=False, key="show_intraday_vwap"):
+        df_5m = fetch_intraday_5m(bundle.symbol)
+        if df_5m.empty:
+            st.info("目前尚未取得今日 5 分 K 盤中資料（可能尚未開盤、休市或暫無分時資料）。")
+        else:
+            fig_5m = go.Figure()
+            fig_5m.add_trace(
+                go.Scatter(
+                    x=df_5m.index,
+                    y=df_5m["Close"],
+                    name="5 分 K 收盤價",
+                    line=dict(color="#42a5f5", width=2.0),
+                )
+            )
+            fig_5m.add_trace(
+                go.Scatter(
+                    x=df_5m.index,
+                    y=df_5m["VWAP"],
+                    name="當日均價線 (VWAP)",
+                    line=dict(color="#ffa726", width=1.8, dash="dash"),
+                )
+            )
+            fig_5m.update_layout(
+                title=f"{bundle.symbol} 今日 5 分 K 走勢 vs 當日均價線 (VWAP)",
+                height=340,
+                margin=dict(l=20, r=20, t=45, b=20),
+                legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+            )
+            st.plotly_chart(fig_5m, width="stretch")
+            last_5m_c = float(df_5m["Close"].iloc[-1])
+            last_vwap = float(df_5m["VWAP"].iloc[-1])
+            vwap_diff_pct = (last_5m_c / last_vwap - 1.0) * 100.0 if last_vwap > 0 else 0.0
+            if last_5m_c >= last_vwap:
+                st.success(
+                    f"📈 目前最新價 `{last_5m_c:,.2f}` 站上當日 VWAP 均價線 (`{last_vwap:,.2f}`，{vwap_diff_pct:+.2f}%)，盤中買盤較佔優勢。"
+                )
+            else:
+                st.warning(
+                    f"📉 目前最新價 `{last_5m_c:,.2f}` 位於當日 VWAP 均價線 (`{last_vwap:,.2f}`，{vwap_diff_pct:+.2f}%) 下方，盤中仍受壓於當日平均成本。"
+                )
 
     sup_summary = (
         f"{cur_rb.bottom_pattern}（{cur_rb.support_source}：`{cur_rb.key_support_price:,.2f}`）"

@@ -8,6 +8,11 @@ import yfinance as yf
 
 from src.cache import cache
 from src.config import INDEX_DISPLAY_NAMES, SYMBOL_ALIASES, TW_INDEX_SYMBOLS
+from src.tw_realtime import (
+    fetch_tw_realtime_quotes,
+    get_tw_market_status,
+    merge_realtime_into_history,
+)
 
 
 @dataclass
@@ -62,48 +67,72 @@ def _flatten_ohlcv(df: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def fetch_stock_bundle(raw_symbol: str, period: str = "1y") -> Optional[StockBundle]:
-    """抓取股票歷史價格與基本面資訊，含本地快取。"""
+def fetch_stock_bundle(
+    raw_symbol: str, period: str = "1y", force_refresh: bool = False
+) -> Optional[StockBundle]:
+    """抓取股票歷史價格與基本面資訊，含本地快取與台股盤中即時價合體。"""
     candidates = normalize_symbol(raw_symbol)
     if not candidates:
         return None
 
     for symbol in candidates:
         cache_key = f"stock_bundle:{symbol}:{period}"
-        cached = cache.get(cache_key)
-        if cached is not None:
-            hist = pd.DataFrame.from_dict(cached["history"], orient="index")
-            if not hist.empty:
-                hist.index = pd.to_datetime(hist.index)
-                return StockBundle(
-                    symbol=symbol,
-                    market=detect_market(symbol),
-                    history=hist,
-                    info=cached["info"],
-                )
-
-        ticker = yf.Ticker(symbol)
-        hist = _flatten_ohlcv(ticker.history(period=period, interval="1d", auto_adjust=True))
-        if hist.empty:
-            continue
-
-        try:
-            raw_info = ticker.info or {}
-        except Exception:
-            raw_info = {}
-
-        info = _extract_fundamentals(raw_info, symbol)
-        serializable_hist = hist.copy()
-        serializable_hist.index = serializable_hist.index.strftime("%Y-%m-%d")
-        cache.set(
-            cache_key,
-            {"history": serializable_hist.to_dict(orient="index"), "info": info},
-            ttl_seconds=900,
+        market = detect_market(symbol)
+        tw_status = get_tw_market_status() if market == "TW" else None
+        is_tw_active = bool(
+            tw_status and (tw_status["is_open"] or tw_status["is_premarket"])
         )
-        # 轉回原本的 dict 格式需注意 orient，直接用標準 orient="split" 更穩
+
+        hist: Optional[pd.DataFrame] = None
+        info: Dict[str, Any] = {}
+
+        if not force_refresh:
+            cached = cache.get(cache_key)
+            if cached is not None:
+                c_hist = pd.DataFrame.from_dict(cached["history"], orient="index")
+                if not c_hist.empty:
+                    c_hist.index = pd.to_datetime(c_hist.index)
+                    hist = c_hist
+                    info = dict(cached["info"])
+
+        if hist is None:
+            ticker = yf.Ticker(symbol)
+            hist = _flatten_ohlcv(
+                ticker.history(period=period, interval="1d", auto_adjust=True)
+            )
+            if hist.empty:
+                continue
+
+            try:
+                raw_info = ticker.info or {}
+            except Exception:
+                raw_info = {}
+
+            info = _extract_fundamentals(raw_info, symbol)
+            serializable_hist = hist.copy()
+            serializable_hist.index = serializable_hist.index.strftime("%Y-%m-%d")
+            ttl_sec = 60 if is_tw_active else 900
+            cache.set(
+                cache_key,
+                {"history": serializable_hist.to_dict(orient="index"), "info": info},
+                ttl_seconds=ttl_sec,
+            )
+
+        if market == "TW" and (is_tw_active or force_refresh):
+            try:
+                rt_map = fetch_tw_realtime_quotes([symbol], bypass_cache=force_refresh)
+                rt_quote = rt_map.get(symbol.upper())
+                if rt_quote is not None:
+                    hist = merge_realtime_into_history(hist, rt_quote)
+                    info["live_quote_time"] = rt_quote.quote_time
+                    info["live_quote_source"] = rt_quote.source
+                    info["is_live_quote"] = rt_quote.is_live
+            except Exception:
+                pass
+
         return StockBundle(
             symbol=symbol,
-            market=detect_market(symbol),
+            market=market,
             history=hist,
             info=info,
         )
