@@ -42,18 +42,26 @@ from src.opportunity_scanner import (
     generate_ai_swap_brief,
     run_opportunity_and_swap_scan,
 )
-from src.rebound_radar import analyze_rebound_setup, scan_market_and_stocks_rebound
+from src import rebound_radar as _rebound_radar
+
+_rebound_radar = importlib.reload(_rebound_radar)
+analyze_rebound_setup = _rebound_radar.analyze_rebound_setup
+detect_ma60_resistance = _rebound_radar.detect_ma60_resistance
+detect_support_and_false_breakdown = _rebound_radar.detect_support_and_false_breakdown
+scan_market_and_stocks_rebound = _rebound_radar.scan_market_and_stocks_rebound
+
 from src.technical import analyze_technicals
-from src.trade_gate import (
-    LIGHT_EXPOSURE_LIMITS,
-    evaluate_entry_gate,
-    evaluate_exit_verdict,
-    evaluate_portfolio_exposure,
-    load_portfolio,
-    remove_position,
-    save_portfolio,
-    upsert_position,
-)
+from src import trade_gate as _trade_gate
+
+_trade_gate = importlib.reload(_trade_gate)
+LIGHT_EXPOSURE_LIMITS = _trade_gate.LIGHT_EXPOSURE_LIMITS
+evaluate_entry_gate = _trade_gate.evaluate_entry_gate
+evaluate_exit_verdict = _trade_gate.evaluate_exit_verdict
+evaluate_portfolio_exposure = _trade_gate.evaluate_portfolio_exposure
+load_portfolio = _trade_gate.load_portfolio
+remove_position = _trade_gate.remove_position
+save_portfolio = _trade_gate.save_portfolio
+upsert_position = _trade_gate.upsert_position
 from src.trade_journal import (
     compute_journal_review,
     delete_trade,
@@ -123,8 +131,13 @@ st.title("📈 智慧股票自動分析系統")
 st.caption("整合線圖技術分析、消息面情緒、名人選股追蹤與短期／長期獲利判斷（支援台股與美股）")
 
 
-def _build_price_chart(df: pd.DataFrame, symbol: str, sub_indicator: str) -> go.Figure:
-    """建立含 K 線、均線、布林通道與副圖指標的互動式 Plotly 圖表。"""
+def _build_price_chart(
+    df: pd.DataFrame,
+    symbol: str,
+    sub_indicator: str,
+    rebound_sig=None,
+) -> go.Figure:
+    """建立含 K 線、均線（含 60MA 季線）、支撐/缺口標註與副圖指標的互動式 Plotly 圖表。"""
     fig = make_subplots(
         rows=2,
         cols=1,
@@ -151,10 +164,13 @@ def _build_price_chart(df: pd.DataFrame, symbol: str, sub_indicator: str) -> go.
     for col_name, label, color in [
         ("SMA_5", "5日線", "#ffa726"),
         ("SMA_20", "20日線", "#42a5f5"),
-        ("SMA_50", "50MA(季線)", "#ab47bc"),
+        ("SMA_50", "50MA(波段線)", "#ab47bc"),
+        ("SMA_60", "60MA(台股季線)", "#ec407a"),
         ("SMA_150", "150MA(半年線)", "#66bb6a"),
         ("SMA_200", "200MA(年線)", "#78909c"),
     ]:
+        if col_name not in df.columns:
+            continue
         fig.add_trace(
             go.Scatter(
                 x=df.index,
@@ -165,6 +181,35 @@ def _build_price_chart(df: pd.DataFrame, symbol: str, sub_indicator: str) -> go.
             row=1,
             col=1,
         )
+
+    if rebound_sig is not None:
+        key_sup = float(getattr(rebound_sig, "key_support_price", 0.0) or 0.0)
+        if key_sup > 0:
+            sup_src = getattr(rebound_sig, "support_source", "") or "關鍵支撐"
+            fig.add_hline(
+                y=key_sup,
+                line_dash="dash",
+                line_color="#26a69a",
+                line_width=1.4,
+                annotation_text=f"{sup_src} {key_sup:,.2f}",
+                annotation_position="bottom right",
+                row=1,
+                col=1,
+            )
+        ngap = getattr(rebound_sig, "nearest_gap", None)
+        if ngap is not None and not getattr(ngap, "filled", True):
+            fig.add_hrect(
+                y0=ngap.gap_low,
+                y1=ngap.gap_high,
+                fillcolor="rgba(255, 167, 38, 0.16)",
+                line_width=1,
+                line_dash="dot",
+                line_color="rgba(255, 167, 38, 0.7)",
+                annotation_text=f"未補缺口 {ngap.gap_low:,.2f}~{ngap.gap_high:,.2f}",
+                annotation_position="top right",
+                row=1,
+                col=1,
+            )
 
     fig.add_trace(
         go.Scatter(
@@ -812,24 +857,61 @@ with tab_rebound:
                         st.error(f"{b_sig.rebound_stage}（{b_sig.rebound_score:.0f} 分）")
                     else:
                         st.info(f"{b_sig.rebound_stage}（{b_sig.rebound_score:.0f} 分）")
+                    b_extra_lines = ""
+                    if getattr(b_sig, "key_support_price", 0.0) > 0:
+                        b_extra_lines += (
+                            f"\n- 底部與假跌破偵測：{getattr(b_sig, 'bottom_pattern', '')} ｜ "
+                            f"{getattr(b_sig, 'false_breakdown_status', '')}"
+                        )
+                    if getattr(b_sig, "ma60_resistance_alert", ""):
+                        b_extra_lines += f"\n- 季線反壓提醒：{getattr(b_sig, 'ma60_resistance_alert', '')}"
                     st.write(
                         f"- 最新收盤：`{b_sig.latest_close:,.2f}` ｜ 20MA 乖離：`{b_sig.bias_20d_pct:+.1f}%` ｜ 連站 5MA：`{b_sig.days_above_ma5}` 日\n"
                         f"- 缺口狀態：{b_sig.gap_status}\n"
                         f"- 止跌關鍵防守：`{b_sig.stop_loss_price:,.2f}` ｜ 反彈壓力目標：`{b_sig.target_1:,.2f}`"
+                        f"{b_extra_lines}"
                     )
 
         st.divider()
         st.markdown("#### 🎯 個股跌深反攻／搶反彈排行（半倉短打 0.75% 風險控管）")
         stock_sigs = rb_res.get("stock_signals", [])
-        if stock_sigs:
+        only_leaders = st.checkbox(
+            "🛡️ 僅顯示「大盤破底抗跌領頭羊」或「假跌破洗盤」標的",
+            key="rb_only_leaders",
+        )
+        display_sigs = (
+            [
+                s
+                for s in stock_sigs
+                if getattr(s, "is_resilient_leader", False)
+                or (
+                    "假跌破" in getattr(s, "false_breakdown_status", "")
+                    and "違反" not in getattr(s, "false_breakdown_status", "")
+                )
+            ]
+            if only_leaders
+            else stock_sigs
+        )
+        if display_sigs:
             rb_df = pd.DataFrame(
                 [
                     {
                         "排名": i + 1,
                         "代碼": s.symbol,
                         "名稱": s.name[:14],
+                        "抗跌領頭羊": "🛡️ 抗跌領頭羊" if getattr(s, "is_resilient_leader", False) else "-",
                         "反彈分": s.rebound_score,
                         "反攻階梯": s.rebound_stage,
+                        "底部型態與支撐": (
+                            f"{getattr(s, 'bottom_pattern', '')} ({getattr(s, 'key_support_price', 0.0):,.2f})"
+                            if getattr(s, "key_support_price", 0.0) > 0
+                            else "-"
+                        ),
+                        "假跌破／季線反壓提醒": (
+                            getattr(s, "ma60_resistance_alert", "")
+                            if getattr(s, "hit_ma60_resistance", False)
+                            else getattr(s, "false_breakdown_status", "-")
+                        ),
                         "20MA乖離": f"{s.bias_20d_pct:+.1f}%",
                         "RSI(14)": s.rsi_14,
                         "連站5MA": f"{s.days_above_ma5}日",
@@ -840,13 +922,13 @@ with tab_rebound:
                         "盈虧比": f"{s.rebound_rr_ratio:.2f}:1",
                         "半倉建議股數": f"{s.suggested_half_shares:,}",
                     }
-                    for i, s in enumerate(stock_sigs)
+                    for i, s in enumerate(display_sigs)
                 ]
             )
             st.dataframe(rb_df, use_container_width=True, hide_index=True)
 
             with st.expander("🔍 查看前 5 名反攻雷達標的詳細判讀與風控建議"):
-                for s in stock_sigs[:5]:
+                for s in display_sigs[:5]:
                     st.markdown(f"**{s.symbol} — {s.name}**（{s.rebound_stage}｜`{s.rebound_score}` 分）")
                     st.write(f"📌 操作建議：{s.action_advice}")
                     if s.reasons:
@@ -854,6 +936,8 @@ with tab_rebound:
                     if s.warnings:
                         st.write("⚠️ 風險警告：" + "；".join(s.warnings))
                     st.write("")
+        elif stock_sigs and only_leaders:
+            st.info("目前掃描池中暫無符合「大盤破底抗跌領頭羊 / 假跌破洗盤」條件之標的，取消勾選可檢視完整排行。")
 
         if rb_res.get("failed_symbols"):
             st.caption(f"以下代碼本次無法取得資料已略過：{', '.join(rb_res['failed_symbols'])}")
@@ -863,9 +947,6 @@ with tab_rebound:
         st.markdown(REBOUND_TRADING_GUIDE)
 
 with tab2:
-    fig = _build_price_chart(tech_res.df, bundle.symbol, sub_indicator)
-    st.plotly_chart(fig, use_container_width=True)
-
     cur_rb = analyze_rebound_setup(
         df=bundle.history,
         symbol=bundle.symbol,
@@ -873,11 +954,24 @@ with tab2:
         market=bundle.market,
         total_capital=float(total_capital),
     )
+    fig = _build_price_chart(tech_res.df, bundle.symbol, sub_indicator, rebound_sig=cur_rb)
+    st.plotly_chart(fig, use_container_width=True)
+
+    sup_summary = (
+        f"{cur_rb.bottom_pattern}（{cur_rb.support_source}：`{cur_rb.key_support_price:,.2f}`）"
+        if cur_rb.key_support_price > 0
+        else "資料不足"
+    )
     st.info(
         f"**⚡ 反攻與跳空缺口即時偵測**：{cur_rb.rebound_stage} ｜ "
         f"20MA 乖離 `{cur_rb.bias_20d_pct:+.1f}%` ｜ 連站 5MA `{cur_rb.days_above_ma5}` 日 ｜ "
-        f"缺口狀態：{cur_rb.gap_status}"
+        f"缺口狀態：{cur_rb.gap_status}  \n"
+        f"**📐 關鍵支撐與假跌破偵測**：{sup_summary} ｜ {cur_rb.false_breakdown_status}"
     )
+    if cur_rb.hit_ma60_resistance and cur_rb.ma60_resistance_alert:
+        st.warning(cur_rb.ma60_resistance_alert)
+    elif cur_rb.ma60_resistance_alert:
+        st.caption(f"📐 {cur_rb.ma60_resistance_alert}")
 
     st.markdown("### 技術訊號明細")
     st.dataframe(pd.DataFrame(tech_res.signals), use_container_width=True, hide_index=True)
@@ -1316,6 +1410,8 @@ with tab7:
                         continue
                     _, ptech = tech_cache_map[psym]
                     latest_row_p = ptech.df.iloc[-1]
+                    sup_p = detect_support_and_false_breakdown(ptech.df, lookback=60)
+                    ma60_p = detect_ma60_resistance(ptech.df)
                     v = evaluate_exit_verdict(
                         pos=pos,
                         latest_price=ptech.latest_close,
@@ -1326,6 +1422,10 @@ with tab7:
                         risk_light=light_now,
                         is_over_exposed=exposure["is_over_exposed"],
                         etf_status=etf_status_map.get(psym, ""),
+                        vol_ratio=float(sup_p["latest_vol_ratio"]),
+                        breakdown_count=int(sup_p["breakdown_count"]),
+                        ma60_resistance_hit=bool(ma60_p["hit_ma60_resistance"]),
+                        sma60=float(ma60_p["sma60"]),
                     )
                     verdicts.append(v)
 

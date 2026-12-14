@@ -297,6 +297,10 @@ def evaluate_exit_verdict(
     risk_light: str,
     is_over_exposed: bool,
     etf_status: str = "",
+    vol_ratio: float = 1.0,
+    breakdown_count: int = 1,
+    ma60_resistance_hit: bool = False,
+    sma60: float = 0.0,
 ) -> ExitVerdict:
     """依據個股型態破位、成本停損、高檔回吐與紅燈減碼邏輯，判定持股處置方式。"""
     sym = str(pos.get("symbol", ""))
@@ -332,6 +336,29 @@ def evaluate_exit_verdict(
         )
 
     if swing_low > 0 and latest_price < swing_low:
+        if vol_ratio < 0.85 and breakdown_count <= 1 and pnl_pct > hard_stop_pct:
+            return ExitVerdict(
+                symbol=sym,
+                shares=shares,
+                avg_cost=avg_cost,
+                latest_price=round(latest_price, 2),
+                pnl_amount=pnl_amount,
+                pnl_pct=pnl_pct,
+                action="🟡 疑似低量假跌破（觀察隔日站回）",
+                suggested_sell_shares=0,
+                trailing_stop_price=trailing_stop,
+                stage=weinstein_stage,
+                reason=(
+                    f"收盤價 ({latest_price:.2f}) 第 1 次跌破關鍵支撐 ({swing_low:.2f})，"
+                    f"但量比僅 {vol_ratio:.2f}x (< 0.85x)，暫視為低量假跌破洗盤觀察隔日站回；"
+                    f"「假跌破只能有一次」，若未站回或第 2 次破底無條件停損。"
+                ),
+            )
+        extra_rule = (
+            f"（第 {breakdown_count} 次跌破關鍵支撐，違反假跌破限一次鐵律）"
+            if breakdown_count >= 2
+            else f"（量比 {vol_ratio:.2f}x）"
+        )
         return ExitVerdict(
             symbol=sym,
             shares=shares,
@@ -343,7 +370,7 @@ def evaluate_exit_verdict(
             suggested_sell_shares=shares,
             trailing_stop_price=trailing_stop,
             stage=weinstein_stage,
-            reason=f"收盤價 ({latest_price:.2f}) 跌破關鍵前低防守位 ({swing_low:.2f})，結構破壞破線出場。",
+            reason=f"收盤價 ({latest_price:.2f}) 跌破關鍵前低防守位 ({swing_low:.2f}){extra_rule}，結構破壞破線出場。",
         )
 
     if pnl_pct <= hard_stop_pct:
@@ -424,6 +451,24 @@ def evaluate_exit_verdict(
             trailing_stop_price=trailing_stop,
             stage=weinstein_stage,
             reason="大盤觸發紅燈且目前總持股水位超過 30% 上限，建議減碼 50% 部位降低曝險。",
+        )
+
+    # 4. 下彎季線 60MA 反壓自動減倉 4 成
+    if ma60_resistance_hit:
+        sell_40 = max(1, round(shares * 0.4))
+        ma60_txt = f" ({sma60:.2f})" if sma60 > 0 else ""
+        return ExitVerdict(
+            symbol=sym,
+            shares=shares,
+            avg_cost=avg_cost,
+            latest_price=round(latest_price, 2),
+            pnl_amount=pnl_amount,
+            pnl_pct=pnl_pct,
+            action="📉 季線反壓建議減倉4成",
+            suggested_sell_shares=sell_40,
+            trailing_stop_price=trailing_stop,
+            stage=weinstein_stage,
+            reason=f"反彈接近下彎季線 60MA{ma60_txt} 大頭部反壓，建議先減倉 40% 鎖定資金，待回測右肩支撐再補回。",
         )
 
     return ExitVerdict(

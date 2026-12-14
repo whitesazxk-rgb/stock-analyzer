@@ -35,7 +35,12 @@ from src.opportunity_scanner import (
     score_1_to_4w_opportunity,
     score_1_to_4w_short_opportunity,
 )
-from src.rebound_radar import analyze_rebound_setup, detect_downside_gaps
+from src.rebound_radar import (
+    analyze_rebound_setup,
+    detect_downside_gaps,
+    detect_ma60_resistance,
+    detect_support_and_false_breakdown,
+)
 from src.technical import analyze_technicals
 from src.trade_gate import (
     evaluate_entry_gate,
@@ -654,3 +659,162 @@ def test_rebound_radar_stages():
     assert sig_rb.stop_loss_price < sig_rb.latest_close < sig_rb.target_1
     # 半倉上限驗證：最多投入 20% = 200,000 元
     assert sig_rb.suggested_half_shares * sig_rb.latest_close <= 200_000.0 + sig_rb.latest_close
+
+
+def test_false_breakdown_once_rule():
+    dates = pd.date_range("2026-10-01", periods=35, freq="B")
+    df_base = pd.DataFrame(
+        {
+            "Open": np.full(35, 103.0),
+            "High": np.full(35, 105.0),
+            "Low": np.full(35, 101.5),
+            "Close": np.full(35, 104.0),
+            "Volume": np.full(35, 10000.0),
+        },
+        index=dates,
+    )
+    # Index 10 建立關鍵長下影線支撐 (Low=98.0, 下影線比例 0.75)
+    df_base.iloc[10, df_base.columns.get_loc("Open")] = 103.0
+    df_base.iloc[10, df_base.columns.get_loc("High")] = 104.0
+    df_base.iloc[10, df_base.columns.get_loc("Low")] = 98.0
+    df_base.iloc[10, df_base.columns.get_loc("Close")] = 102.5
+
+    # A. 第 1 次低量跌破 98.0 (Volume=5000)
+    df_a = df_base.copy()
+    df_a.iloc[-1, df_a.columns.get_loc("Open")] = 98.5
+    df_a.iloc[-1, df_a.columns.get_loc("High")] = 99.0
+    df_a.iloc[-1, df_a.columns.get_loc("Low")] = 96.5
+    df_a.iloc[-1, df_a.columns.get_loc("Close")] = 97.0
+    df_a.iloc[-1, df_a.columns.get_loc("Volume")] = 5000.0
+    res_a = detect_support_and_false_breakdown(df_a, lookback=60)
+    assert res_a["key_support_price"] == 98.0
+    assert "長下影線支撐" in res_a["support_source"]
+    assert res_a["breakdown_count"] == 1
+    assert res_a["is_low_vol_false_breakdown"] is True
+    assert res_a["is_confirmed_breakdown"] is False
+
+    # B. 第 1 次低量跌破 -> 站回 -> 第 2 次再度跌破 (違反限一次鐵律)
+    df_b = df_base.copy()
+    df_b.iloc[-3, df_b.columns.get_loc("Close")] = 97.0
+    df_b.iloc[-3, df_b.columns.get_loc("Low")] = 96.5
+    df_b.iloc[-3, df_b.columns.get_loc("Volume")] = 5000.0
+    df_b.iloc[-2, df_b.columns.get_loc("Close")] = 99.5
+    df_b.iloc[-1, df_b.columns.get_loc("Close")] = 97.0
+    df_b.iloc[-1, df_b.columns.get_loc("Low")] = 96.5
+    df_b.iloc[-1, df_b.columns.get_loc("Volume")] = 5000.0
+    res_b = detect_support_and_false_breakdown(df_b, lookback=60)
+    assert res_b["breakdown_count"] == 2
+    assert res_b["is_confirmed_breakdown"] is True
+
+    # C. 第 1 次帶量真跌破 (Volume=25000)
+    df_c = df_base.copy()
+    df_c.iloc[-1, df_c.columns.get_loc("Close")] = 97.0
+    df_c.iloc[-1, df_c.columns.get_loc("Low")] = 96.5
+    df_c.iloc[-1, df_c.columns.get_loc("Volume")] = 25000.0
+    res_c = detect_support_and_false_breakdown(df_c, lookback=60)
+    assert res_c["breakdown_count"] == 1
+    assert res_c["is_confirmed_breakdown"] is True
+
+
+def test_ma60_resistance_and_exit_verdict_rules():
+    dates = pd.date_range("2026-08-01", periods=70, freq="B")
+    # 前 50 天從 145 下滑到 100，之後維持在 100~110 間，讓 SMA_60 持續下彎且現價接近 SMA_60 下緣
+    closes = np.concatenate([np.linspace(145.0, 100.0, 50), np.linspace(101.0, 114.0, 20)])
+    df = pd.DataFrame(
+        {
+            "Open": closes - 0.5,
+            "High": closes + 1.0,
+            "Low": closes - 1.0,
+            "Close": closes,
+            "Volume": np.full(70, 12000.0),
+        },
+        index=dates,
+    )
+    # 動態將最後一天 Close 調整為略低於當前估算之 SMA_60 約 1.5%
+    ma60_est = float(df["Close"].iloc[-60:].mean())
+    df.iloc[-1, df.columns.get_loc("Close")] = round(ma60_est * 0.985, 2)
+    ma60_res = detect_ma60_resistance(df)
+    assert ma60_res["is_ma60_down"] is True
+    assert ma60_res["hit_ma60_resistance"] is True
+    assert "減碼 40%" in ma60_res["alert"]
+
+    pos = {"symbol": "2330.TW", "shares": 1000, "avg_cost": 105.0, "mode": "短線模式"}
+    v_trim = evaluate_exit_verdict(
+        pos=pos,
+        latest_price=112.0,
+        sma10=110.0,
+        sma50=111.0,
+        swing_low=100.0,
+        weinstein_stage="第三階段（做頭）",
+        risk_light="綠燈",
+        is_over_exposed=False,
+        ma60_resistance_hit=True,
+        sma60=114.0,
+    )
+    assert v_trim.action == "📉 季線反壓建議減倉4成"
+    assert v_trim.suggested_sell_shares == 400
+
+    v_fb1 = evaluate_exit_verdict(
+        pos=pos,
+        latest_price=99.0,
+        sma10=102.0,
+        sma50=105.0,
+        swing_low=100.0,
+        weinstein_stage="第三階段（做頭）",
+        risk_light="綠燈",
+        is_over_exposed=False,
+        vol_ratio=0.6,
+        breakdown_count=1,
+    )
+    assert "低量假跌破" in v_fb1.action
+    assert v_fb1.suggested_sell_shares == 0
+
+    v_fb2 = evaluate_exit_verdict(
+        pos=pos,
+        latest_price=99.0,
+        sma10=102.0,
+        sma50=105.0,
+        swing_low=100.0,
+        weinstein_stage="第三階段（做頭）",
+        risk_light="綠燈",
+        is_over_exposed=False,
+        vol_ratio=0.6,
+        breakdown_count=2,
+    )
+    assert v_fb2.action == "🚨 立即停損出場"
+    assert v_fb2.suggested_sell_shares == 1000
+
+
+def test_resilient_leader_and_multi_bottom():
+    dates = pd.date_range("2026-09-01", periods=45, freq="B")
+    closes = np.full(45, 108.0)
+    lows = np.full(45, 106.0)
+    highs = np.full(45, 110.0)
+    opens = np.full(45, 107.0)
+    # 3 次明顯回測 100.0 的三重底（間隔 >= 4 天）
+    for idx in (8, 20, 32):
+        lows[idx] = 100.0
+        closes[idx] = 103.5
+        opens[idx] = 104.0
+        highs[idx] = 105.0
+    # 最後 5 天守穩在 104~106
+    closes[-5:] = np.array([103.0, 103.5, 104.0, 105.0, 106.0])
+    lows[-5:] = np.array([102.0, 102.5, 103.0, 104.0, 105.0])
+
+    df = pd.DataFrame(
+        {
+            "Open": opens,
+            "High": highs,
+            "Low": lows,
+            "Close": closes,
+            "Volume": np.full(45, 10000.0),
+        },
+        index=dates,
+    )
+    sup = detect_support_and_false_breakdown(df, lookback=60)
+    assert sup["bottom_touches"] >= 3
+    assert "三重底" in sup["bottom_pattern"] or "多重底" in sup["bottom_pattern"]
+
+    sig = analyze_rebound_setup(df, "2330.TW", "台積電", "TW", 1_000_000, market_weak=True)
+    assert sig.is_resilient_leader is True
+    assert any("抗跌領頭羊" in r for r in sig.reasons)

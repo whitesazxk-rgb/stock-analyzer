@@ -50,6 +50,223 @@ class ReboundSignal:
     reasons: List[str] = field(default_factory=list)
     warnings: List[str] = field(default_factory=list)
     action_advice: str = ""
+    key_support_price: float = 0.0
+    support_source: str = ""
+    bottom_pattern: str = ""
+    false_breakdown_status: str = ""
+    breakdown_count: int = 0
+    latest_vol_ratio: float = 1.0
+    hit_ma60_resistance: bool = False
+    ma60_resistance_alert: str = ""
+    is_resilient_leader: bool = False
+
+
+def detect_support_and_false_breakdown(
+    df: pd.DataFrame, lookback: int = 60
+) -> Dict[str, Any]:
+    """偵測關鍵長下影線／波段支撐、多重底結構與「假跌破只能有一次」低量洗盤狀態。"""
+    default_res: Dict[str, Any] = {
+        "key_support_price": 0.0,
+        "support_date": "",
+        "support_source": "",
+        "bottom_touches": 0,
+        "bottom_pattern": "資料不足",
+        "breakdown_count": 0,
+        "false_breakdown_status": "資料不足",
+        "latest_vol_ratio": 1.0,
+        "is_low_vol_false_breakdown": False,
+        "is_confirmed_breakdown": False,
+    }
+    if df is None or df.empty or len(df) < 5:
+        return default_res
+
+    if "Vol_Ratio" not in df.columns or "SMA_60" not in df.columns:
+        ind = compute_indicators(df)
+    else:
+        ind = df
+
+    sub = ind.tail(lookback)
+    if sub.empty:
+        return default_res
+
+    if len(sub) >= 15:
+        base_win = sub.iloc[:-5]
+    elif len(sub) >= 8:
+        base_win = sub.iloc[:-3]
+    else:
+        base_win = sub
+
+    base_min_low = float(base_win["Low"].min())
+    best_shadow_low: Optional[float] = None
+    best_shadow_pos: Optional[int] = None
+
+    for pos in range(len(base_win)):
+        row = base_win.iloc[pos]
+        o_p = float(row["Open"]) if float(row["Open"]) > 0 else float(row["Close"])
+        c_p = float(row["Close"])
+        h_p = float(row["High"])
+        l_p = float(row["Low"])
+        bar_range = max(0.0001, h_p - l_p)
+        lower_shadow_ratio = (min(o_p, c_p) - l_p) / bar_range
+        if l_p <= base_min_low * 1.06 and lower_shadow_ratio >= 0.45:
+            if best_shadow_low is None or l_p < best_shadow_low:
+                best_shadow_low = l_p
+                best_shadow_pos = pos
+
+    if best_shadow_pos is not None and best_shadow_low is not None:
+        support_pos = best_shadow_pos
+        key_support = round(best_shadow_low, 2)
+        idx_val = base_win.index[support_pos]
+        support_date = idx_val.strftime("%Y-%m-%d") if hasattr(idx_val, "strftime") else str(idx_val)[:10]
+        support_source = f"長下影線支撐 ({support_date})"
+    else:
+        min_idx_label = base_win["Low"].idxmin()
+        support_pos = int(base_win.index.get_loc(min_idx_label)) if isinstance(base_win.index.get_loc(min_idx_label), (int,)) else 0
+        key_support = round(float(base_win["Low"].iloc[support_pos]), 2)
+        idx_val = base_win.index[support_pos]
+        support_date = idx_val.strftime("%Y-%m-%d") if hasattr(idx_val, "strftime") else str(idx_val)[:10]
+        support_source = f"波段低點 ({support_date})"
+
+    # 多重底偵測（間隔至少 4 個交易日且 Low 落在 key_support ±2.5% 內）
+    bottom_touches = 0
+    last_touch_pos = -10
+    low_band = key_support * 0.975
+    high_band = key_support * 1.025
+    for pos in range(len(sub)):
+        l_val = float(sub["Low"].iloc[pos])
+        if low_band <= l_val <= high_band and (pos - last_touch_pos) >= 4:
+            bottom_touches += 1
+            last_touch_pos = pos
+
+    if bottom_touches >= 4:
+        bottom_pattern = f"複合型多重底（回測 {bottom_touches} 次）"
+    elif bottom_touches == 3:
+        bottom_pattern = "三重底結構（回測 3 次）"
+    elif bottom_touches == 2:
+        bottom_pattern = "雙底 / W底結構（回測 2 次）"
+    else:
+        bottom_pattern = "單一低點支撐"
+
+    # 假跌破與「假跌破只能有一次」追蹤
+    threshold = key_support * 0.998
+    scan_start = support_pos + 1 if (support_pos + 1) < len(sub) else max(0, len(sub) - 25)
+    breakdown_count = 0
+    episode_vol_ratio = 1.0
+    last_break_idx = -1
+    in_breakdown = False
+    if scan_start > 0 and float(sub["Close"].iloc[scan_start - 1]) < threshold:
+        in_breakdown = True
+
+    for pos in range(scan_start, len(sub)):
+        c_val = float(sub["Close"].iloc[pos])
+        vr_raw = sub["Vol_Ratio"].iloc[pos]
+        vr = float(vr_raw) if pd.notna(vr_raw) and float(vr_raw) > 0 else 1.0
+        if c_val < threshold:
+            if not in_breakdown:
+                breakdown_count += 1
+                episode_vol_ratio = vr
+                last_break_idx = pos
+                in_breakdown = True
+        else:
+            in_breakdown = False
+
+    latest_close = float(sub["Close"].iloc[-1])
+    latest_vr_raw = sub["Vol_Ratio"].iloc[-1]
+    latest_vol_ratio = round(float(latest_vr_raw) if pd.notna(latest_vr_raw) and float(latest_vr_raw) > 0 else 1.0, 2)
+    days_since_last_break = (len(sub) - 1 - last_break_idx) if last_break_idx >= 0 else 999
+
+    is_low_vol_false_breakdown = False
+    is_confirmed_breakdown = False
+
+    if latest_close < threshold:
+        if breakdown_count <= 1 and episode_vol_ratio < 0.85:
+            is_low_vol_false_breakdown = True
+            false_breakdown_status = (
+                f"🟡 疑似第 1 次低量假跌破洗盤（量比 {episode_vol_ratio:.2f}x < 0.85x，觀察隔日站回；二度破底強制停損）"
+            )
+        elif breakdown_count >= 2:
+            is_confirmed_breakdown = True
+            false_breakdown_status = (
+                f"🚨 第 {breakdown_count} 次跌破關鍵支撐 {key_support:,.2f}（違反假跌破限一次鐵律，強制停損）"
+            )
+        else:
+            is_confirmed_breakdown = True
+            false_breakdown_status = (
+                f"🚨 帶量真跌破支撐 {key_support:,.2f}（量比 {episode_vol_ratio:.2f}x），確認破底停損"
+            )
+    else:
+        if breakdown_count == 1 and days_since_last_break <= 5 and episode_vol_ratio < 0.85:
+            is_low_vol_false_breakdown = True
+            false_breakdown_status = (
+                f"🔥 第 1 次低量假跌破已站回支撐 {key_support:,.2f}（洗盤完成買點；再度跌破無條件停損）"
+            )
+        elif latest_close <= key_support * 1.03:
+            false_breakdown_status = f"🟢 回測關鍵支撐 {key_support:,.2f} 附近守穩"
+        else:
+            false_breakdown_status = f"正常運行於支撐 {key_support:,.2f} 上方"
+
+    return {
+        "key_support_price": key_support,
+        "support_date": support_date,
+        "support_source": support_source,
+        "bottom_touches": bottom_touches,
+        "bottom_pattern": bottom_pattern,
+        "breakdown_count": breakdown_count,
+        "false_breakdown_status": false_breakdown_status,
+        "latest_vol_ratio": latest_vol_ratio,
+        "is_low_vol_false_breakdown": is_low_vol_false_breakdown,
+        "is_confirmed_breakdown": is_confirmed_breakdown,
+    }
+
+
+def detect_ma60_resistance(df: pd.DataFrame) -> Dict[str, Any]:
+    """偵測股價反彈是否逼近下彎季線 (60MA) 反壓區，觸發減倉 40% 提醒。"""
+    default_res: Dict[str, Any] = {
+        "sma60": 0.0,
+        "is_ma60_down": False,
+        "dist_to_ma60_pct": 0.0,
+        "hit_ma60_resistance": False,
+        "alert": "",
+    }
+    if df is None or df.empty or len(df) < 2:
+        return default_res
+
+    ind = compute_indicators(df) if "SMA_60" not in df.columns else df
+    sma60_raw = ind["SMA_60"].iloc[-1]
+    prev_idx = -6 if len(ind) >= 6 else 0
+    sma60_prev_raw = ind["SMA_60"].iloc[prev_idx]
+
+    if pd.isna(sma60_raw) or float(sma60_raw) <= 0:
+        return default_res
+
+    sma60_now = round(float(sma60_raw), 2)
+    sma60_prev = float(sma60_prev_raw) if pd.notna(sma60_prev_raw) else sma60_now
+    latest_close = float(ind["Close"].iloc[-1])
+
+    is_ma60_down = sma60_now > 0 and sma60_now < sma60_prev * 0.999
+    dist_to_ma60_pct = round((latest_close / sma60_now - 1.0) * 100.0, 2)
+    hit_ma60_resistance = is_ma60_down and (-3.5 <= dist_to_ma60_pct <= 0.8)
+
+    if hit_ma60_resistance:
+        alert = (
+            f"📉 觸及下彎季線 60MA ({sma60_now:,.2f}) 反壓（距離 {dist_to_ma60_pct:+.1f}%）："
+            f"建議先減碼 40%，待回測右肩支撐再接回"
+        )
+    elif is_ma60_down and latest_close < sma60_now:
+        alert = (
+            f"上方有下彎季線 60MA ({sma60_now:,.2f}) 反壓（距離 {dist_to_ma60_pct:+.1f}%），"
+            f"反彈接近時留意減倉 4 成"
+        )
+    else:
+        alert = ""
+
+    return {
+        "sma60": sma60_now,
+        "is_ma60_down": is_ma60_down,
+        "dist_to_ma60_pct": dist_to_ma60_pct,
+        "hit_ma60_resistance": hit_ma60_resistance,
+        "alert": alert,
+    }
 
 
 def detect_downside_gaps(
@@ -102,6 +319,7 @@ def analyze_rebound_setup(
     name: str,
     market: str,
     total_capital: float = 1_000_000.0,
+    market_weak: bool = False,
 ) -> ReboundSignal:
     """計算單一標的之跌深反攻階梯、缺口位置與半倉短打風控點位。"""
     ind = compute_indicators(df)
@@ -142,6 +360,8 @@ def analyze_rebound_setup(
 
     max_vol_ratio_3d = float(ind["Vol_Ratio_5"].tail(3).max())
     unfilled_gap, recent_filled_gap = detect_downside_gaps(ind, lookback=15)
+    sup_info = detect_support_and_false_breakdown(ind, lookback=60)
+    ma60_info = detect_ma60_resistance(ind)
 
     # 缺口狀態說明
     if recent_filled_gap is not None:
@@ -247,6 +467,36 @@ def analyze_rebound_setup(
     raw_shares = int(half_risk_budget / risk_per_share)
     suggested_half_shares = max(0, min(raw_shares, max_position_cap))
 
+    key_support_price = float(sup_info["key_support_price"])
+    is_low_vol_fb = bool(sup_info["is_low_vol_false_breakdown"])
+    is_confirmed_bd = bool(sup_info["is_confirmed_breakdown"])
+    bottom_touches = int(sup_info["bottom_touches"])
+    hit_ma60_res = bool(ma60_info["hit_ma60_resistance"])
+    ma60_alert = str(ma60_info["alert"])
+
+    if is_low_vol_fb and key_support_price > 0 and latest_close >= key_support_price * 0.998:
+        score = min(98.0, round(score + 5.0, 1))
+        reasons.append(sup_info["false_breakdown_status"])
+    elif is_low_vol_fb:
+        warnings.append(sup_info["false_breakdown_status"])
+    elif is_confirmed_bd:
+        warnings.append(sup_info["false_breakdown_status"])
+
+    if hit_ma60_res and ma60_alert:
+        warnings.append(ma60_alert)
+
+    is_resilient_leader = False
+    if (
+        market_weak
+        and not is_confirmed_bd
+        and key_support_price > 0
+        and latest_close >= key_support_price * 0.985
+        and (no_new_low_3d or is_low_vol_fb or bottom_touches >= 2)
+    ):
+        is_resilient_leader = True
+        score = min(98.0, round(score + 4.0, 1))
+        reasons.append("🛡️ 大盤破底抗跌領頭羊（大盤測低時仍守住關鍵支撐打底）")
+
     return ReboundSignal(
         symbol=symbol,
         name=name,
@@ -271,10 +521,23 @@ def analyze_rebound_setup(
         reasons=reasons,
         warnings=warnings,
         action_advice=advice,
+        key_support_price=key_support_price,
+        support_source=str(sup_info["support_source"]),
+        bottom_pattern=str(sup_info["bottom_pattern"]),
+        false_breakdown_status=str(sup_info["false_breakdown_status"]),
+        breakdown_count=int(sup_info["breakdown_count"]),
+        latest_vol_ratio=float(sup_info["latest_vol_ratio"]),
+        hit_ma60_resistance=hit_ma60_res,
+        ma60_resistance_alert=ma60_alert,
+        is_resilient_leader=is_resilient_leader,
     )
 
 
-def _scan_one_rebound(symbol: str, total_capital: float) -> Optional[ReboundSignal]:
+def _scan_one_rebound(
+    symbol: str,
+    total_capital: float,
+    market_weak: bool = False,
+) -> Optional[ReboundSignal]:
     try:
         bundle = fetch_stock_bundle(symbol, period="6mo")
         if bundle is None or bundle.history.empty:
@@ -285,9 +548,20 @@ def _scan_one_rebound(symbol: str, total_capital: float) -> Optional[ReboundSign
             name=str(bundle.info.get("name", bundle.symbol)),
             market=bundle.market,
             total_capital=total_capital,
+            market_weak=market_weak,
         )
     except Exception:
         return None
+
+
+def _is_benchmark_weak(sig: Optional[ReboundSignal]) -> bool:
+    if sig is None:
+        return False
+    return (
+        not sig.above_ma5
+        or "禁止接刀" in sig.rebound_stage
+        or sig.bias_20d_pct <= -2.0
+    )
 
 
 def scan_market_and_stocks_rebound(
@@ -297,10 +571,15 @@ def scan_market_and_stocks_rebound(
 ) -> Dict[str, Any]:
     """掃描大盤 (^TWII, ^SOX) 與候選個股的反攻與搶反彈訊號。"""
     market_benchmarks: List[ReboundSignal] = []
+    bench_map: Dict[str, ReboundSignal] = {}
     for idx_sym in ("^TWII", "^SOX"):
         sig = _scan_one_rebound(idx_sym, total_capital)
         if sig is not None:
             market_benchmarks.append(sig)
+            bench_map[idx_sym] = sig
+
+    tw_weak = _is_benchmark_weak(bench_map.get("^TWII"))
+    us_weak = _is_benchmark_weak(bench_map.get("^SOX"))
 
     unique_syms: List[str] = []
     seen = set()
@@ -319,9 +598,15 @@ def scan_market_and_stocks_rebound(
     total = len(unique_syms)
     done = 0
 
+    def _pick_weak_flag(sym: str) -> bool:
+        upper = sym.upper()
+        if upper.endswith(".TW") or upper.endswith(".TWO"):
+            return tw_weak
+        return us_weak
+
     with ThreadPoolExecutor(max_workers=4) as executor:
         fut_map = {
-            executor.submit(_scan_one_rebound, sym, total_capital): sym
+            executor.submit(_scan_one_rebound, sym, total_capital, _pick_weak_flag(sym)): sym
             for sym in unique_syms
         }
         for fut in as_completed(fut_map):
@@ -342,6 +627,7 @@ def scan_market_and_stocks_rebound(
     return {
         "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "market_benchmarks": market_benchmarks,
+        "market_weak": {"TW": tw_weak, "US": us_weak},
         "stock_signals": signals,
         "failed_symbols": failed,
     }
